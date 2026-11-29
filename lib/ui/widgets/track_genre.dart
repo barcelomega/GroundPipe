@@ -32,7 +32,9 @@ class _TrackGenreState extends State<TrackGenre> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.track.id != widget.track.id ||
         oldWidget.resolveMissing != widget.resolveMissing ||
-        oldWidget.track.genre != widget.track.genre) _load();
+        oldWidget.track.genre != widget.track.genre) {
+      _load();
+    }
   }
 
   @override

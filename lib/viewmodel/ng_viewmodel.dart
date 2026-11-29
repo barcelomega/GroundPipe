@@ -473,7 +473,9 @@ class NgViewModel extends ChangeNotifier {
     for (final track in page) {
       if (_contextTracks.containsKey(track.id) ||
           _library?.isBlacklisted(track.id) == true ||
-          _authors?.isBlocked(track) == true) continue;
+          _authors?.isBlocked(track) == true) {
+        continue;
+      }
       _contextTracks[track.id] = track;
       _queue.add(track);
       _shuffleSession?.addTrack(track);
@@ -610,7 +612,9 @@ class NgViewModel extends ChangeNotifier {
   Future<void> setTrackGain(String trackId, int gainDb) async {
     if (currentTrack?.id != trackId ||
         _trackGainDb == null ||
-        gainDb == _trackGainDb) return;
+        gainDb == _trackGainDb) {
+      return;
+    }
     RangeError.checkValueInInterval(
         gainDb, LocalDb.minTrackGainDb, LocalDb.maxTrackGainDb);
     final gen = _playGen;
@@ -762,7 +766,9 @@ class NgViewModel extends ChangeNotifier {
   void _onTrackCompleted() {
     if (isLoadingTrack ||
         currentTrack == null ||
-        _lastCompletedId == currentTrack!.id) return;
+        _lastCompletedId == currentTrack!.id) {
+      return;
+    }
     if (_repeat == 2) {
       audioHandler.seek(Duration.zero);
       audioHandler.play();

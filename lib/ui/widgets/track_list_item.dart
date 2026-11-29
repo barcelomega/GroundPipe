@@ -133,7 +133,7 @@ class TrackRow extends StatelessWidget {
     final row = Material(
       color: isCurrent
           ? Color.alphaBlend(
-              colorScheme.primary.withOpacity(0.14),
+              colorScheme.primary.withValues(alpha: 0.14),
               colorScheme.surface,
             )
           : Colors.transparent,

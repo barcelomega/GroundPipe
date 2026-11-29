@@ -48,7 +48,7 @@ class _CachePinButtonState extends State<CachePinButton> {
               icon: Icon(
                 cached ? Icons.push_pin : Icons.push_pin_outlined,
                 color: busy
-                    ? colors.onSurface.withOpacity(0.38)
+                    ? colors.onSurface.withValues(alpha: 0.38)
                     : cached
                         ? colors.primary
                         : null,

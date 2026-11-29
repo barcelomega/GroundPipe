@@ -12,7 +12,9 @@ sealed class NewgroundsLink {
     if (uri == null ||
         !{'http', 'https'}.contains(uri.scheme) ||
         uri.userInfo.isNotEmpty ||
-        uri.hasPort) return null;
+        uri.hasPort) {
+      return null;
+    }
     if (uri.host == 'newgrounds.com' || uri.host == 'www.newgrounds.com') {
       final id = _listen.firstMatch(uri.path)?.group(1);
       return id == null ? null : TrackLink(id);

@@ -1296,7 +1296,7 @@ void main() {
     player.selectTrack(first);
     await tester.pumpAndSettle();
     expect(row(first.title).color,
-        Color.alphaBlend(scheme.primary.withOpacity(0.14), scheme.surface));
+        Color.alphaBlend(scheme.primary.withValues(alpha: 0.14), scheme.surface));
     expect(outlineColor(), scheme.tertiary);
     expect(row(second.title).color, Colors.transparent);
 

@@ -260,7 +260,9 @@ class RecommendationsViewModel extends ChangeNotifier {
       if (next == null ||
           tracks.length >= LocalDb.recommendationFavoriteLimit ||
           currentPage >= 10 ||
-          !visited.add(next)) break;
+          !visited.add(next)) {
+        break;
+      }
       await Future<void>.delayed(const Duration(seconds: 1));
       if (scan != _scan) return 0;
       currentPage++;

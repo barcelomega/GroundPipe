@@ -103,7 +103,7 @@ class _WaveformProgressState extends State<WaveformProgress> {
             image: _waveformImage!,
             progress: widget.progress.clamp(0.0, 1.0),
             activeColor: colorScheme.primary,
-            inactiveColor: colorScheme.onSurfaceVariant.withOpacity(0.3),
+            inactiveColor: colorScheme.onSurfaceVariant.withValues(alpha: 0.3),
           ),
           size: const Size(double.infinity, 48),
         ),
@@ -144,11 +144,11 @@ class _WaveformPainter extends CustomPainter {
   /// constant (the translation column) and alpha comes from the luminance,
   /// scaled by the color's own opacity.
   static ColorFilter _tint(Color color) {
-    final a = color.opacity;
+    final a = color.a;
     return ColorFilter.matrix(<double>[
-      0, 0, 0, 0, color.red.toDouble(),
-      0, 0, 0, 0, color.green.toDouble(),
-      0, 0, 0, 0, color.blue.toDouble(),
+      0, 0, 0, 0, color.r * 255,
+      0, 0, 0, 0, color.g * 255,
+      0, 0, 0, 0, color.b * 255,
       0.299 * a, 0.587 * a, 0.114 * a, 0, 0,
     ]);
   }

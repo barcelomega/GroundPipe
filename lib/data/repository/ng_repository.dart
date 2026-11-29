@@ -268,7 +268,9 @@ class NgRepository {
           text.isEmpty ||
           RegExp(r'\b(views?|listens?|votes?|downloads?|favorites?|faves?)\b',
                   caseSensitive: false)
-              .hasMatch(text)) continue;
+              .hasMatch(text)) {
+        continue;
+      }
       return text;
     }
     return '';

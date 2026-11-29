@@ -617,7 +617,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
 
                 // Range dropdown
                 DropdownButtonFormField<String>(
-                  value: tempRange,
+                  initialValue: tempRange,
                   decoration: const InputDecoration(
                     labelText: 'Range',
                     border: OutlineInputBorder(),
@@ -640,7 +640,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
 
                 // Sort By dropdown
                 DropdownButtonFormField<String>(
-                  value: tempSort,
+                  initialValue: tempSort,
                   decoration: const InputDecoration(
                     labelText: 'Sort By',
                     border: OutlineInputBorder(),
@@ -659,7 +659,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
                 // Artist Type dropdown
                 DropdownButtonFormField<String>(
                   isExpanded: true,
-                  value: tempArtistType,
+                  initialValue: tempArtistType,
                   decoration: const InputDecoration(
                     labelText: 'Showing',
                     border: OutlineInputBorder(),

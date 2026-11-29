@@ -206,7 +206,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             borderRadius: BorderRadius.circular(16),
                             boxShadow: [
                               BoxShadow(
-                                color: colorScheme.shadow.withOpacity(0.3),
+                                color: colorScheme.shadow.withValues(alpha: 0.3),
                                 blurRadius: 24,
                                 offset: const Offset(0, 8),
                               ),
