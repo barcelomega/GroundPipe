@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 
+import '../model/ng_audio_genres.dart';
 import '../model/playlist.dart';
 import '../model/track.dart';
 import '../model/author.dart';
@@ -12,9 +13,13 @@ class LocalDb {
   /// entries are loaded from the network when the user scrolls further.
   static const int timelineArtworkCacheLimit = 25;
 
-  /// Likes are shown 50 at a time. Only this first page is kept in the
-  /// permanent artwork store; the rest use the normal lazy artwork cache.
-  static const int likesPageSize = 50;
+  /// Only previews of the newest likes are kept in the permanent store.
+  /// This limit does not apply to the list or its playback queue.
+  static const int likesArtworkCacheLimit = 50;
+  static const int recommendationPageSize = 50;
+
+  static const int minTrackGainDb = -12;
+  static const int maxTrackGainDb = 12;
 
   /// Per-author recommendation cache is capped at the newest 500 favorites.
   static const int recommendationFavoriteLimit = 500;
@@ -34,7 +39,7 @@ class LocalDb {
     final path = join(await getDatabasesPath(), 'ngmusic.db');
     return openDatabase(
       path,
-      version: 21,
+      version: 24,
       onUpgrade: (db, from, to) async {
         if (from < 2) {
           await db.execute('''
@@ -215,8 +220,16 @@ class LocalDb {
           // Add mp3_url column to staged_likes for consistency with playlist_tracks
           final columns = await db.rawQuery('PRAGMA table_info(staged_likes)');
           if (!columns.any((row) => row['name'] == 'mp3_url')) {
-            await db.execute('ALTER TABLE staged_likes ADD COLUMN mp3_url TEXT');
+            await db
+                .execute('ALTER TABLE staged_likes ADD COLUMN mp3_url TEXT');
           }
+        }
+        if (from < 22) await db.execute(_trackGainsTable);
+        if (from < 23) await _upgradeRecommendations(db);
+        if (from < 24) {
+          await db.execute(
+              'ALTER TABLE recommendation_metadata ADD COLUMN $_recommendationGenreColumn');
+          await _backfillRecommendationGenres(db);
         }
       },
       onCreate: (db, _) async {
@@ -309,7 +322,15 @@ class LocalDb {
         await db.execute(_recommendationSourceScoresTable);
         await db.execute(_recommendationSourceStateTable);
         await db.execute(_timelineCacheTable);
-        await db.execute(_recommendationCardsTable);
+        await db.execute('''
+          CREATE TABLE recommendation_metadata (
+            track_id TEXT PRIMARY KEY, track_json TEXT NOT NULL,
+            $_recommendationGenreColumn
+          )
+        ''');
+        await db.execute(_recommendationRankIndex);
+        await _addRecommendationRevisions(db);
+        await db.execute(_trackGainsTable);
       },
     );
   }
@@ -333,6 +354,50 @@ class LocalDb {
       genre TEXT NOT NULL
     )
   ''';
+
+  // Gain belongs to the Newgrounds ID, independent of likes, pins and playlists.
+  static const _trackGainsTable = '''
+    CREATE TABLE track_gains (
+      track_id TEXT NOT NULL PRIMARY KEY,
+      gain_db INTEGER NOT NULL CHECK (gain_db BETWEEN $minTrackGainDb AND $maxTrackGainDb AND gain_db != 0)
+    )
+  ''';
+
+  Future<int> getTrackGain(String trackId) async {
+    final d = await db;
+    final rows = await d.query('track_gains',
+        columns: ['gain_db'], where: 'track_id = ?', whereArgs: [trackId]);
+    return rows.isEmpty ? 0 : rows.single['gain_db'] as int;
+  }
+
+  Future<void> setTrackGain(String trackId, int gainDb) async {
+    final d = await db;
+    if (gainDb == 0) {
+      await d
+          .delete('track_gains', where: 'track_id = ?', whereArgs: [trackId]);
+    } else {
+      await d.insert('track_gains', {'track_id': trackId, 'gain_db': gainDb},
+          conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+  }
+
+  Future<Map<String, int>> getTrackGains() async {
+    final rows = await (await db).query('track_gains');
+    return {
+      for (final row in rows) row['track_id'] as String: row['gain_db'] as int
+    };
+  }
+
+  Future<void> replaceTrackGains(Map<String, int> gains) async {
+    final batch = (await db).batch()..delete('track_gains');
+    for (final entry in gains.entries) {
+      if (entry.value != 0) {
+        batch.insert(
+            'track_gains', {'track_id': entry.key, 'gain_db': entry.value});
+      }
+    }
+    await batch.commit(noResult: true);
+  }
 
   static const _recommendationFavoritesTable = '''
     CREATE TABLE IF NOT EXISTS recommendation_author_favorites (
@@ -402,6 +467,95 @@ class LocalDb {
     )
   ''';
 
+  static const _recommendationGenreColumn = "genre_id TEXT NOT NULL DEFAULT ''";
+  static const _recommendationRankIndex = '''
+    CREATE INDEX recommendation_rank ON recommendation_source_scores
+      (source, score DESC, track_id DESC)
+  ''';
+
+  static Future<void> _addRecommendationRevisions(Database db) async {
+    for (final name in ['like_version', 'scanned_version']) {
+      await db.execute('ALTER TABLE recommendation_author_state '
+          'ADD COLUMN $name INTEGER NOT NULL DEFAULT 0');
+    }
+  }
+
+  static Future<void> _upgradeRecommendations(Database db) async {
+    await db.execute('''
+      CREATE TABLE recommendation_metadata (
+        track_id TEXT PRIMARY KEY, track_json TEXT NOT NULL
+      )
+    ''');
+    await db.execute('INSERT OR IGNORE INTO recommendation_metadata '
+        'SELECT track_id, track_json FROM recommendation_cards');
+    await db.execute('DROP TABLE recommendation_cards');
+    await db.execute(_recommendationRankIndex);
+    await _addRecommendationRevisions(db);
+    // Older versions stored a separate scan for each playlist. Reuse a
+    // completed scan rather than contacting the same artist again.
+    final scoped = await db.query('recommendation_author_state',
+        where: "instr(username, ':') > 0", orderBy: 'complete DESC');
+    for (final state in scoped) {
+      final old = state['username'] as String;
+      final name = old.split(':').last;
+      final current = await db.query('recommendation_author_state',
+          where: 'username = ?', whereArgs: [name]);
+      if (current.isEmpty || current.single['complete'] != 1) {
+        await db.delete('recommendation_author_favorites',
+            where: 'username = ?', whereArgs: [name]);
+        await db.update('recommendation_author_favorites', {'username': name},
+            where: 'username = ?', whereArgs: [old]);
+        await db.insert(
+            'recommendation_author_state', {...state, 'username': name},
+            conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await db.delete('recommendation_author_state',
+          where: 'username = ?', whereArgs: [old]);
+      await db.delete('recommendation_author_favorites',
+          where: 'username = ?', whereArgs: [old]);
+    }
+    final saved = await db.query('recommendation_source_state',
+        where: 'source = ?', whereArgs: ['likes_author_map']);
+    if (saved.isNotEmpty) {
+      final previous =
+          (saved.single['fingerprint'] as String).split(',').toSet();
+      final dirty = <String>{};
+      for (final row in await db.query('staged_likes')) {
+        final track = StagedLike.fromMap(row).toTrack();
+        final author = Author.fromTrack(track).username;
+        if (!previous.contains('${track.id}=$author')) dirty.add(author);
+      }
+      for (final author in dirty) {
+        await db.update('recommendation_author_state', {'like_version': 1},
+            where: 'username = ?', whereArgs: [author]);
+      }
+    }
+  }
+
+  static Future<void> _backfillRecommendationGenres(Database db) async {
+    var lastRow = 0;
+    while (true) {
+      final rows = await db.rawQuery('''
+        SELECT rowid, track_json FROM recommendation_metadata
+        WHERE rowid > ? ORDER BY rowid LIMIT 500
+      ''', [lastRow]);
+      if (rows.isEmpty) return;
+      final batch = db.batch();
+      for (final row in rows) {
+        lastRow = row['rowid'] as int;
+        final track = _decodeRecommendationCard(row['track_json'] as String);
+        if (track == null || track.genre.isEmpty) continue;
+        batch.update(
+          'recommendation_metadata',
+          {'genre_id': NgAudioGenres.idForStoredGenre(track.genre)},
+          where: 'rowid = ?',
+          whereArgs: [lastRow],
+        );
+      }
+      await batch.commit(noResult: true);
+    }
+  }
+
   Future<(String, String)?> getTimelineCache() async {
     final d = await db;
     final rows = await d.query('timeline_cache', where: 'id = 1');
@@ -464,13 +618,6 @@ class LocalDb {
         whereArgs: [trackId],
       );
     }
-    await d.rawDelete('''
-      DELETE FROM track_recommendations
-      WHERE track_id NOT IN (
-        SELECT track_id FROM track_recommendations
-        ORDER BY fetched_at DESC LIMIT $_maxTrackRecommendationSets
-      )
-    ''');
     return rows.isEmpty ? null : rows.first['tracks_json'] as String;
   }
 
@@ -495,12 +642,6 @@ class LocalDb {
     });
   }
 
-  Future<Set<String>> getRecommendationCardTrackIds() async {
-    final d = await db;
-    final rows = await d.query('recommendation_cards', columns: ['track_id']);
-    return rows.map((row) => row['track_id'] as String).toSet();
-  }
-
   Future<Set<String>> getCachedTrackIds() async {
     final d = await db;
     final rows = await d.query('cached_tracks', columns: ['track_id']);
@@ -515,14 +656,17 @@ class LocalDb {
       'staged_likes',
       columns: ['track_id'],
       orderBy: 'liked_at DESC',
-      limit: likesPageSize,
+      limit: likesArtworkCacheLimit,
     );
     ids.addAll(likeRows.map((row) => row['track_id'] as String));
-    for (final table in [
-      'playlist_tracks',
-      'recommendation_cards',
-    ]) {
-      final rows = await d.query(table, columns: ['track_id']);
+    final playlistRows =
+        await d.query('playlist_tracks', columns: ['track_id']);
+    ids.addAll(playlistRows.map((row) => row['track_id'] as String));
+    for (final source in await getRecommendationSourcesInUse()) {
+      final rows = await d.rawQuery(
+          'SELECT s.track_id FROM recommendation_source_scores s '
+          '$_recommendationEligibility $_recommendationOrder LIMIT ?',
+          [source, recommendationPageSize]);
       ids.addAll(rows.map((row) => row['track_id'] as String));
     }
     ids.addAll(await getRecentRecommendationArtworkIds());
@@ -549,45 +693,102 @@ class LocalDb {
     return rows.map((row) => row['source'] as String).toSet();
   }
 
-  Future<void> pruneRecommendationCards(
-      String source, Set<String> keepIds) async {
+  static const _recommendationEligibility = '''
+    WHERE s.source = ?
+      AND s.track_id NOT IN (SELECT track_id FROM staged_likes)
+      AND s.track_id NOT IN (SELECT track_id FROM playlist_tracks)
+      AND s.track_id NOT IN (SELECT track_id FROM blacklisted_tracks)
+  ''';
+  static const _recommendationOrder = 'ORDER BY s.score DESC, s.track_id DESC';
+
+  Future<List<Track>> recommendationPage(
+    String source, {
+    required int limit,
+    int offset = 0,
+    Set<String> genreIds = const {},
+  }) async {
+    final genreFilter = genreIds.isEmpty
+        ? ''
+        : 'AND m.genre_id IN (${List.filled(genreIds.length, '?').join(', ')})';
+    final rows = await (await db).rawQuery('''
+      SELECT s.track_id, m.track_json AS card
+      FROM recommendation_source_scores s
+      LEFT JOIN recommendation_metadata m ON m.track_id = s.track_id
+      $_recommendationEligibility
+      $genreFilter
+      $_recommendationOrder LIMIT ? OFFSET ?
+    ''', [source, ...genreIds, limit, offset]);
+    return rows.map((row) {
+      final track = _decodeRecommendationCard(row['card'] as String?);
+      if (track != null) return track;
+      final id = row['track_id'] as String;
+      return Track(
+          id: id,
+          title: 'Track $id',
+          artist: '',
+          genre: '',
+          iconUrl: '',
+          duration: 0,
+          audioType: 3);
+    }).toList();
+  }
+
+  static Track? _decodeRecommendationCard(String? card) {
+    if (card == null) return null;
+    try {
+      return Track.fromJson(jsonDecode(card) as Map<String, dynamic>);
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    }
+  }
+
+  Future<Map<String, Object?>> recommendationAuthor(String username) async {
     final d = await db;
-    await d.transaction((txn) async {
-      if (keepIds.isEmpty) {
-        await txn.delete('recommendation_cards',
-            where: 'source = ?', whereArgs: [source]);
-        return;
-      }
-      final placeholders = List.filled(keepIds.length, '?').join(',');
-      await txn.delete(
-        'recommendation_cards',
-        where: 'source = ? AND track_id NOT IN ($placeholders)',
-        whereArgs: [source, ...keepIds],
-      );
+    return d.transaction((txn) async {
+      await txn.insert('recommendation_author_state', {'username': username},
+          conflictAlgorithm: ConflictAlgorithm.ignore);
+      return (await txn.query('recommendation_author_state',
+              where: 'username = ?', whereArgs: [username]))
+          .single;
     });
   }
 
-  Future<void> pruneCardsWithoutRecommendationScores() async {
+  /// Only publish complete author scans. A failed refresh leaves the old
+  /// favorites, their weight, and the pending like revision intact.
+  Future<void> saveRecommendationAuthor(
+      String username, int version, int count, List<Track> tracks) async {
     final d = await db;
-    await d.rawDelete('''
-      DELETE FROM recommendation_cards
-      WHERE NOT EXISTS (
-        SELECT 1 FROM recommendation_source_scores AS scores
-        WHERE scores.source = recommendation_cards.source
-          AND scores.track_id = recommendation_cards.track_id
-      )
-    ''');
-  }
-
-  Future<void> pruneTrackRecommendationsToRecentSets() async {
-    final d = await db;
-    await d.rawDelete('''
-      DELETE FROM track_recommendations
-      WHERE track_id NOT IN (
-        SELECT track_id FROM track_recommendations
-        ORDER BY fetched_at DESC LIMIT $_maxTrackRecommendationSets
-      )
-    ''');
+    await d.transaction((txn) async {
+      await txn.delete('recommendation_author_favorites',
+          where: 'username = ?', whereArgs: [username]);
+      final batch = txn.batch();
+      for (var i = 0; i < tracks.length; i++) {
+        final track = tracks[i];
+        batch.insert(
+            'recommendation_metadata',
+            {
+              'track_id': track.id,
+              'track_json': jsonEncode(track.toJson()),
+              'genre_id': NgAudioGenres.idForStoredGenre(track.genre),
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace);
+        batch.insert('recommendation_author_favorites',
+            {'username': username, 'track_id': track.id, 'favorite_rank': i});
+      }
+      batch.update(
+          'recommendation_author_state',
+          {
+            'scanned_version': version,
+            'complete': 1,
+            'next_url': null,
+            'favorite_count': count
+          },
+          where: 'username = ?',
+          whereArgs: [username]);
+      await batch.commit(noResult: true);
+    });
   }
 
   Future<Set<String>> getRecentRecommendationArtworkIds() async {
@@ -610,60 +811,6 @@ class LocalDb {
       } catch (_) {}
     }
     return ids;
-  }
-
-  Future<void> pruneRecommendationAuthors(Set<String> usedAuthorKeys) async {
-    final d = await db;
-    await d.transaction((txn) async {
-      final rows =
-          await txn.query('recommendation_author_state', columns: ['username']);
-      for (final row in rows) {
-        final username = row['username'] as String;
-        if (usedAuthorKeys.contains(username)) continue;
-        await txn.delete('recommendation_author_favorites',
-            where: 'username = ?', whereArgs: [username]);
-        await txn.delete('recommendation_author_state',
-            where: 'username = ?', whereArgs: [username]);
-      }
-    });
-  }
-
-  Future<Map<String, String>> getRecommendationCards(String source) async {
-    final d = await db;
-    final rows = await d.query('recommendation_cards',
-        columns: ['track_id', 'track_json'],
-        where: 'source = ?',
-        whereArgs: [source]);
-    return {
-      for (final row in rows)
-        row['track_id'] as String: row['track_json'] as String
-    };
-  }
-
-  Future<void> saveRecommendationCards(
-      String source, Map<String, String> trackJsonById) async {
-    final d = await db;
-    await d.transaction((txn) async {
-      final batch = txn.batch();
-      for (final entry in trackJsonById.entries) {
-        batch.insert(
-          'recommendation_cards',
-          {
-            'source': source,
-            'track_id': entry.key,
-            'track_json': entry.value,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-      }
-      await batch.commit(noResult: true);
-    });
-  }
-
-  Future<void> clearRecommendationCards(String source) async {
-    final d = await db;
-    await d.delete('recommendation_cards',
-        where: 'source = ?', whereArgs: [source]);
   }
 
   Future<String?> getTrackGenre(String id) async {
@@ -857,44 +1004,6 @@ class LocalDb {
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
     }
-  }
-
-  Future<void> saveRecommendationFavoritePage(
-      String username, List<String> trackIds,
-      {required String? nextUrl}) async {
-    await commitRecommendationFavoritePage(
-      username,
-      trackIds: trackIds,
-      nextUrl: nextUrl,
-    );
-  }
-
-  Future<void> updateRecommendationAuthorState(String username,
-      {required String? nextUrl}) async {
-    final d = await db;
-    await d.insert(
-        'recommendation_author_state',
-        {
-          'username': username,
-          'next_url': nextUrl,
-          'complete': nextUrl == null ? 1 : 0,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace);
-  }
-
-  Future<void> addRecommendationFavoriteIds(
-      String username, List<String> trackIds) async {
-    await prependRecommendationFavoriteIds(username, trackIds);
-  }
-
-  Future<void> mergeRecommendationFavoritePage(
-      String username, List<String> trackIds,
-      {required String? nextUrl}) async {
-    await commitRecommendationFavoritePage(
-      username,
-      trackIds: trackIds,
-      nextUrl: nextUrl,
-    );
   }
 
   Future<void> commitRecommendationFavoritePage(String username,
@@ -1094,26 +1203,6 @@ class LocalDb {
     }
   }
 
-  Future<void> saveRecommendationFavoriteIds(
-      String username, List<String> trackIds) async {
-    final d = await db;
-    await d.transaction((txn) async {
-      await txn.delete('recommendation_author_favorites',
-          where: 'username = ?', whereArgs: [username]);
-      final batch = txn.batch();
-      var rank = 1;
-      for (final trackId in _uniqueIds(trackIds)) {
-        batch.insert('recommendation_author_favorites', {
-          'username': username,
-          'track_id': trackId,
-          'favorite_rank': rank++,
-        });
-      }
-      await batch.commit(noResult: true);
-      await _trimRecommendationFavorites(txn, username);
-    });
-  }
-
   Future<void> rebuildRecommendationScores(Map<String, double> authorWeights,
       {String source = 'likes'}) async {
     final d = await db;
@@ -1171,20 +1260,6 @@ class LocalDb {
     return p.copyWith(id: id);
   }
 
-  Future<Playlist> createPlaylistWithNgId(String name,
-      {required String ngId}) async {
-    final d = await db;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final p = Playlist(name: name, createdAt: now, ngId: ngId);
-    final id = await d.insert('playlists', p.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.ignore);
-    if (id != 0) return p.copyWith(id: id);
-    final rows = await d.query('playlists',
-        where: 'ng_id = ?', whereArgs: [ngId], limit: 1);
-    if (rows.isEmpty) return p;
-    return Playlist.fromMap(rows.first);
-  }
-
   Future<void> renamePlaylist(int id, String name) async {
     final d = await db;
     await d.update('playlists', {'name': name},
@@ -1211,18 +1286,8 @@ class LocalDb {
       }
       await txn.delete('recommendation_source_scores',
           where: 'source = ?', whereArgs: [recommendationSource]);
-      await txn.delete('recommendation_cards',
-          where: 'source = ?', whereArgs: [recommendationSource]);
       await txn.delete('recommendation_source_state',
           where: 'source = ?', whereArgs: [recommendationSource]);
-      await txn.rawDelete('''
-        DELETE FROM recommendation_cards
-        WHERE NOT EXISTS (
-          SELECT 1 FROM recommendation_source_scores AS scores
-          WHERE scores.source = recommendation_cards.source
-            AND scores.track_id = recommendation_cards.track_id
-        )
-      ''');
       await txn
           .delete('playlist_tracks', where: 'playlist_id = ?', whereArgs: [id]);
       await txn.delete('playlists', where: 'id = ?', whereArgs: [id]);
@@ -1248,14 +1313,6 @@ class LocalDb {
     return rows.map((row) => row['track_id'] as String).toSet();
   }
 
-  Future<int> trackCountForPlaylist(int playlistId) async {
-    final d = await db;
-    final r = await d.rawQuery(
-        'SELECT COUNT(*) as c FROM playlist_tracks WHERE playlist_id = ?',
-        [playlistId]);
-    return (r.first['c'] as int?) ?? 0;
-  }
-
   Future<bool> isTrackInPlaylist(int playlistId, String trackId) async {
     final d = await db;
     final r = await d.query(
@@ -1267,40 +1324,56 @@ class LocalDb {
     return r.isNotEmpty;
   }
 
-  Future<void> addTrackToPlaylist(int playlistId, Track track) async {
+  Future<void> addTrackToPlaylist(int playlistId, Track track) =>
+      addTracksToPlaylist(playlistId, [track]);
+
+  Future<void> addTracksToPlaylist(int playlistId, List<Track> tracks) async {
+    if (tracks.isEmpty) return;
     final d = await db;
     await d.transaction((txn) async {
       final rows = await txn.rawQuery(
-        'SELECT COALESCE(MAX(position), -1) + 1 AS next_position '
-        'FROM playlist_tracks WHERE playlist_id = ?',
+        'SELECT COALESCE(MAX(t.position), -1) + 1 AS next_position '
+        'FROM playlists p LEFT JOIN playlist_tracks t ON t.playlist_id = p.id '
+        'WHERE p.id = ? GROUP BY p.id',
         [playlistId],
       );
-      final position = rows.first['next_position'] as int;
-      final pt = PlaylistTrack(
-        playlistId: playlistId,
-        trackId: track.id,
-        title: track.title,
-        artist: track.artist,
-        authorUrl: track.authorUrl,
-        iconUrl: track.iconUrl,
-        duration: track.duration,
-        genre: track.genre.isEmpty ? null : track.genre,
-        mp3Url: track.mp3Url,
-        position: position,
-        addedAt: DateTime.now().millisecondsSinceEpoch,
-      );
-      await txn.insert('playlist_tracks', pt.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      if (rows.isEmpty) throw StateError('Playlist no longer exists');
+      var position = rows.first['next_position'] as int;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final batch = txn.batch();
+      for (final track in tracks) {
+        final pt = PlaylistTrack(
+          playlistId: playlistId,
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          authorUrl: track.authorUrl,
+          iconUrl: track.iconUrl,
+          duration: track.duration,
+          genre: track.genre.isEmpty ? null : track.genre,
+          mp3Url: track.mp3Url,
+          position: position++,
+          addedAt: now,
+        );
+        batch.insert('playlist_tracks', pt.toMap(),
+            conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+      await batch.commit(noResult: true);
     });
   }
 
-  Future<void> removeTrackFromPlaylist(int playlistId, String trackId) async {
-    final d = await db;
-    await d.delete(
-      'playlist_tracks',
-      where: 'playlist_id = ? AND track_id = ?',
-      whereArgs: [playlistId, trackId],
-    );
+  Future<void> removeTrackFromPlaylist(int playlistId, String trackId) =>
+      removeTracksFromPlaylist(playlistId, [trackId]);
+
+  Future<void> removeTracksFromPlaylist(
+      int playlistId, List<String> trackIds) async {
+    final batch = (await db).batch();
+    for (final trackId in trackIds) {
+      batch.delete('playlist_tracks',
+          where: 'playlist_id = ? AND track_id = ?',
+          whereArgs: [playlistId, trackId]);
+    }
+    await batch.commit(noResult: true);
   }
 
   Future<void> reorderPlaylistTracks(
@@ -1317,81 +1390,6 @@ class LocalDb {
       }
     });
   }
-
-  Future<List<Favorite>> getFavorites() async {
-    final d = await db;
-    final rows = await d.query('favorites', orderBy: 'added_at DESC');
-    return rows.map(Favorite.fromMap).toList();
-  }
-
-  Future<bool> isFavorite(String trackId) async {
-    final d = await db;
-    final r = await d.query(
-      'favorites',
-      where: 'track_id = ?',
-      whereArgs: [trackId],
-      limit: 1,
-    );
-    return r.isNotEmpty;
-  }
-
-  Future<void> addFavorite(Track track, {bool isNg = false}) async {
-    final d = await db;
-    final fav = Favorite(
-      trackId: track.id,
-      title: track.title,
-      artist: track.artist,
-      iconUrl: track.iconUrl,
-      duration: track.duration,
-      genre: track.genre.isEmpty ? null : track.genre,
-      addedAt: DateTime.now().millisecondsSinceEpoch,
-      isNg: isNg,
-    );
-    await d.insert('favorites', fav.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace);
-  }
-
-  Future<void> removeFavorite(String trackId) async {
-    final d = await db;
-    await d.delete('favorites', where: 'track_id = ?', whereArgs: [trackId]);
-  }
-
-  Future<void> setFavoriteIsNg(String trackId, bool isNg) async {
-    final d = await db;
-    await d.update('favorites', {'is_ng': isNg ? 1 : 0},
-        where: 'track_id = ?', whereArgs: [trackId]);
-  }
-
-  Future<void> toggleFavorite(Track track, {bool isNg = false}) async {
-    if (await isFavorite(track.id)) {
-      await removeFavorite(track.id);
-    } else {
-      await addFavorite(track, isNg: isNg);
-    }
-  }
-
-  static Track playlistTrackToTrack(PlaylistTrack pt) => Track(
-        id: pt.trackId,
-        title: pt.title,
-        artist: pt.artist,
-        genre: pt.genre ?? '',
-        genreVerified: (pt.genre ?? '').isNotEmpty,
-        iconUrl: pt.iconUrl,
-        duration: pt.duration,
-        audioType: 3,
-        mp3Url: pt.mp3Url,
-      );
-
-  static Track favoriteToTrack(Favorite f) => Track(
-        id: f.trackId,
-        title: f.title,
-        artist: f.artist,
-        genre: f.genre ?? '',
-        genreVerified: (f.genre ?? '').isNotEmpty,
-        iconUrl: f.iconUrl,
-        duration: f.duration,
-        audioType: 3,
-      );
 
   // Blacklist methods
   Future<bool> isBlacklisted(String trackId) async {
@@ -1436,7 +1434,14 @@ class LocalDb {
   // Staged likes methods
   Future<List<StagedLike>> getStagedLikes() async {
     final d = await db;
-    final rows = await d.query('staged_likes', orderBy: 'liked_at DESC');
+    // Older likes can lack the genre even when the listen-page lookup is cached.
+    final rows = await d.rawQuery('''
+      SELECT s.id, s.track_id, s.title, s.artist, s.author_url, s.icon_url,
+             s.duration, s.mp3_url, s.liked_at,
+             COALESCE(NULLIF(TRIM(s.genre), ''), g.genre) AS genre
+      FROM staged_likes s LEFT JOIN track_genres g ON g.track_id = s.track_id
+      ORDER BY s.liked_at DESC
+    ''');
     return rows.map(StagedLike.fromMap).toList();
   }
 
@@ -1464,8 +1469,22 @@ class LocalDb {
       mp3Url: track.mp3Url,
       likedAt: DateTime.now().millisecondsSinceEpoch,
     );
-    await d.insert('staged_likes', like.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace);
+    await d.transaction((txn) async {
+      final batch = txn.batch();
+      batch.insert('staged_likes', like.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore);
+      _recordNewLike(batch, track);
+      await batch.commit(noResult: true);
+    });
+  }
+
+  // changes() belongs to the immediately preceding INSERT OR IGNORE. Repeated
+  // imports aren't new likes. A like during a scan dirties the next refresh.
+  void _recordNewLike(Batch batch, Track track) {
+    batch.rawUpdate(
+        'UPDATE recommendation_author_state '
+        'SET like_version = like_version + 1 WHERE username = ? AND changes() > 0',
+        [Author.fromTrack(track).username]);
   }
 
   /// Merge imported likes in one transaction. Existing rows are kept as-is,
@@ -1494,80 +1513,24 @@ class LocalDb {
         );
         batch.insert('staged_likes', like.toMap(),
             conflictAlgorithm: ConflictAlgorithm.ignore);
+        _recordNewLike(batch, track);
       }
       await batch.commit(noResult: true);
     });
   }
 
-  Future<void> removeStagedLike(String trackId) async {
-    final d = await db;
-    await d.delete('staged_likes', where: 'track_id = ?', whereArgs: [trackId]);
+  Future<void> removeStagedLike(String trackId) => removeStagedLikes([trackId]);
+
+  Future<void> removeStagedLikes(List<String> trackIds) async {
+    final batch = (await db).batch();
+    for (final trackId in trackIds) {
+      batch.delete('staged_likes', where: 'track_id = ?', whereArgs: [trackId]);
+    }
+    await batch.commit(noResult: true);
   }
 
   Future<void> clearStagedLikes() async {
     final d = await db;
     await d.delete('staged_likes');
-  }
-
-  static Track stagedLikeToTrack(StagedLike sl) => Track(
-        id: sl.trackId,
-        title: sl.title,
-        artist: sl.artist,
-        genre: sl.genre ?? '',
-        genreVerified: (sl.genre ?? '').isNotEmpty,
-        iconUrl: sl.iconUrl,
-        duration: sl.duration,
-        audioType: 3,
-      );
-
-  // Cached tracks methods
-  Future<String?> getCachedTrackPath(String trackId) async {
-    final d = await db;
-    final r = await d.query(
-      'cached_tracks',
-      where: 'track_id = ?',
-      whereArgs: [trackId],
-      limit: 1,
-    );
-    if (r.isEmpty) return null;
-    return r.first['local_path'] as String?;
-  }
-
-  Future<bool> isTrackCached(String trackId) async {
-    final d = await db;
-    final r = await d.query(
-      'cached_tracks',
-      where: 'track_id = ?',
-      whereArgs: [trackId],
-      limit: 1,
-    );
-    return r.isNotEmpty;
-  }
-
-  Future<void> addCachedTrack(
-      String trackId, String localPath, int size) async {
-    final d = await db;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    await d.insert(
-      'cached_tracks',
-      {
-        'track_id': trackId,
-        'local_path': localPath,
-        'cached_at': now,
-        'size': size,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-  }
-
-  Future<void> removeCachedTrack(String trackId) async {
-    final d = await db;
-    await d
-        .delete('cached_tracks', where: 'track_id = ?', whereArgs: [trackId]);
-  }
-
-  Future<List<Map<String, dynamic>>> getAllCachedTracks() async {
-    final d = await db;
-    return await d.query('cached_tracks', orderBy: 'cached_at DESC');
   }
 }

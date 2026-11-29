@@ -1,55 +1,53 @@
-import 'dart:async';
-import 'dart:ui' show AppExitResponse;
-
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'data/repository/cache_manager.dart';
 import 'data/repository/image_cache_manager.dart';
 import 'player/ng_audio_handler.dart';
-import 'ui/screens/discover_screen_new.dart';
-import 'ui/screens/library_screen_new.dart';
+import 'ui/newgrounds_links.dart';
+import 'ui/screens/discover_screen.dart';
+import 'ui/screens/library_screen.dart';
 import 'ui/screens/timeline_screen.dart';
 import 'ui/screens/recommended_screen.dart';
 import 'ui/widgets/mini_player.dart';
+import 'ui/theme/app_theme.dart';
 import 'viewmodel/authors_viewmodel.dart';
 
 import 'viewmodel/ng_viewmodel.dart';
 import 'viewmodel/library_viewmodel.dart';
 import 'viewmodel/recommendations_viewmodel.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Artist avatars and large covers use a small shared disk cache. Track
   // icons and the mini player are handled by CacheManager's artwork store.
-  CachedNetworkImageProvider.defaultCacheManager = AppImageCacheManager.instance;
+  CachedNetworkImageProvider.defaultCacheManager =
+      AppImageCacheManager.instance;
   // Cap Flutter's decoded image cache; metadata LRUs in NgRepository have
   // separate small entry limits.
   PaintingBinding.instance.imageCache.maximumSizeBytes = 384 * 1024 * 1024;
-  // Wipe transient previews from the previous run and refresh the permanent
-  // icon store without delaying the first frame.
-  unawaited(CacheManager.instance.initializeArtworkCaches());
-  AppLifecycleListener(
-    onExitRequested: () async {
-      // Promote cached previews of durable tracks before the temporary store
-      // is wiped.
-      await CacheManager.instance.syncPermanentArtwork();
-      await CacheManager.instance.clearTemporaryArtwork();
-      return AppExitResponse.exit;
-    },
-  );
-  runApp(NgMusicApp(handler: NgAudioHandler()));
+  // Finish local housekeeping before a new row can write to the temp store.
+  await CacheManager.instance.initializeArtworkCaches();
+  final preferences = await SharedPreferences.getInstance();
+  runApp(NgMusicApp(handler: NgAudioHandler(), preferences: preferences));
 }
 
 class NgMusicApp extends StatelessWidget {
   final NgAudioHandler handler;
-  const NgMusicApp({super.key, required this.handler});
+  final SharedPreferences preferences;
+  const NgMusicApp({
+    super.key,
+    required this.handler,
+    required this.preferences,
+  });
 
   @override
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
+        ChangeNotifierProvider(create: (_) => AppThemeController(preferences)),
         ChangeNotifierProvider(create: (_) => AuthorsViewModel()),
         ChangeNotifierProvider(create: (_) => LibraryViewModel()),
         ChangeNotifierProvider(
@@ -60,27 +58,25 @@ class NgMusicApp extends StatelessWidget {
         ChangeNotifierProvider(
           create: (context) => RecommendationsViewModel(
             context.read<LibraryViewModel>(),
+            onTracksLoaded: context.read<NgViewModel>().extendQueue,
           ),
         ),
       ],
-      child: MaterialApp(
-        title: 'GroundPipe',
-        theme: ThemeData(
-          useMaterial3: true,
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: Colors.deepPurple,
-            brightness: Brightness.light,
-          ),
-        ),
-        darkTheme: ThemeData(
-          useMaterial3: true,
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: Colors.deepPurple,
-            brightness: Brightness.dark,
-          ),
-        ),
-        themeMode: ThemeMode.dark,
-        home: const RootShell(),
+      child: Consumer<AppThemeController>(
+        builder: (_, appearance, __) {
+          final palette = appearance.palette;
+          return MaterialApp(
+            title: 'GroundPipe',
+            theme: buildAppTheme(Brightness.light, palette: palette),
+            darkTheme: buildAppTheme(
+              Brightness.dark,
+              palette: palette,
+              amoled: appearance.amoled,
+            ),
+            themeMode: ThemeMode.dark,
+            home: const IncomingNewgroundsLinks(child: RootShell()),
+          );
+        },
       ),
     );
   }
@@ -94,72 +90,30 @@ class RootShell extends StatefulWidget {
 }
 
 class _RootShellState extends State<RootShell> {
+  static const _timelineIndex = 2;
   int _currentIndex = 0;
-
-  static const _screens = [
-    DiscoverScreen(),
-    RecommendedScreen(),
-    TimelineScreen(),
-    LibraryScreen(),
-  ];
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: IndexedStack(index: _currentIndex, children: _screens),
+      body: IndexedStack(
+        index: _currentIndex,
+        children: [
+          const DiscoverScreen(),
+          const RecommendedScreen(),
+          TimelineScreen(isActive: _currentIndex == _timelineIndex),
+          const LibraryScreen(),
+        ],
+      ),
       bottomNavigationBar: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Consumer<RecommendationsViewModel>(
-            builder: (context, recommendations, _) {
-              if (!recommendations.isGathering) return const SizedBox.shrink();
-              return Material(
-                color: Theme.of(context).colorScheme.secondaryContainer,
-                child: SafeArea(
-                  top: false,
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Gathering statistics, please wait',
-                            style: Theme.of(context).textTheme.labelLarge,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
           Consumer<TimelineProgress>(
             builder: (context, progress, _) {
               if (!progress.isLoading) return const SizedBox.shrink();
-              return Material(
-                color: Theme.of(context).colorScheme.secondaryContainer,
-                child: SafeArea(
-                  top: false,
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            progress.isAssembling
-                                ? 'Loading timeline... Sorting tracks'
-                                : 'Loading timeline...',
-                            style: Theme.of(context).textTheme.labelLarge,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
+              return _LoadingBanner(progress.isAssembling
+                  ? 'Loading timeline... Sorting tracks'
+                  : 'Loading timeline...');
             },
           ),
           const MiniPlayer(),
@@ -194,5 +148,27 @@ class _RootShellState extends State<RootShell> {
         ],
       ),
     );
+  }
+}
+
+class _LoadingBanner extends StatelessWidget {
+  const _LoadingBanner(this.message);
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+        color: theme.colorScheme.secondaryContainer,
+        child: SafeArea(
+            top: false,
+            child: SizedBox(
+                width: double.infinity,
+                child: Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    child: Text(message,
+                        style: theme.textTheme.labelLarge?.copyWith(
+                            color: theme.colorScheme.onSecondaryContainer))))));
   }
 }

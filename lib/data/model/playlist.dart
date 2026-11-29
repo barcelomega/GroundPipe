@@ -15,7 +15,8 @@ class Playlist {
     this.ngId,
   });
 
-  Playlist copyWith({int? id, String? name, String? description, String? ngId}) =>
+  Playlist copyWith(
+          {int? id, String? name, String? description, String? ngId}) =>
       Playlist(
         id: id ?? this.id,
         name: name ?? this.name,
@@ -112,89 +113,6 @@ class PlaylistTrack {
         genreVerified: (genre ?? '').isNotEmpty,
         mp3Url: mp3Url,
       );
-}
-
-class Favorite {
-  final int? id;
-  final String trackId;
-  final String title;
-  final String artist;
-  final String iconUrl;
-  final int duration;
-  final String? genre;
-  final int addedAt;
-
-  final bool isNg;
-
-  const Favorite({
-    this.id,
-    required this.trackId,
-    required this.title,
-    required this.artist,
-    required this.iconUrl,
-    required this.duration,
-    this.genre,
-    required this.addedAt,
-    this.isNg = false,
-  });
-
-  Map<String, dynamic> toMap() => {
-        if (id != null) 'id': id,
-        'track_id': trackId,
-        'title': title,
-        'artist': artist,
-        'icon_url': iconUrl,
-        'duration': duration,
-        'genre': genre,
-        'added_at': addedAt,
-        'is_ng': isNg ? 1 : 0,
-      };
-
-  factory Favorite.fromMap(Map<String, dynamic> m) => Favorite(
-        id: m['id'] as int?,
-        trackId: m['track_id'] as String,
-        title: m['title'] as String,
-        artist: m['artist'] as String,
-        iconUrl: m['icon_url'] as String,
-        duration: m['duration'] as int? ?? 0,
-        genre: m['genre'] as String?,
-        addedAt: m['added_at'] as int,
-        isNg: (m['is_ng'] as int? ?? 0) == 1,
-      );
-}
-
-class NgCloudPlaylist {
-  final String id;
-  final String name;
-  final String? url;
-  final int? entries;
-  final String? iconUrl;
-
-  const NgCloudPlaylist({
-    required this.id,
-    required this.name,
-    this.url,
-    this.entries,
-    this.iconUrl,
-  });
-}
-
-class NgFaveButton {
-  final String key;
-  final String userkey;
-  final bool? active;
-
-  final String? followUrl;
-
-  final String? unfollowUrl;
-
-  const NgFaveButton({
-    required this.key,
-    required this.userkey,
-    this.active,
-    this.followUrl,
-    this.unfollowUrl,
-  });
 }
 
 class StagedLike {

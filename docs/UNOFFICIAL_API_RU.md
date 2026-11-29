@@ -80,7 +80,7 @@ ng_session=…; ng_remember=…; ng_user0=…; XSRF-TOKEN=…; newgrounds_sessio
 На каждой странице есть мета-тег:
 
 ```html
-<meta name="csrf-token" content="NiZ1eFflg5QQEvqYU0VY4OUmhEwYhlPw6zixFwZX">
+<meta name="csrf-token" content="example-csrf-token">
 ```
 
 jQuery сайта вставляет его в каждый AJAX заголовком:

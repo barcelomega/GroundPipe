@@ -1,59 +1,91 @@
 package com.barcelomega.groundpipe
 
-import android.webkit.CookieManager
+import android.Manifest
+import android.content.Context
 import android.content.Intent
-import com.barcelomega.groundpipe.player.PlaybackBridge
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    override fun provideFlutterEngine(context: Context): FlutterEngine =
+        GroundPipeRuntime.attach(this)
 
-    private var playbackBridge: PlaybackBridge? = null
+    override fun shouldDestroyEngineWithHost() = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            handleLink(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLink(intent)
+    }
+
+    private fun handleLink(intent: Intent) {
+        val link = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_SEND -> intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            else -> null
+        }
+        if (link != null) GroundPipeRuntime.openLink(link)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        val messenger = flutterEngine.dartExecutor.binaryMessenger
-
-        MethodChannel(messenger, "ngmusic/cookies").setMethodCallHandler { call, result ->
-            when (call.method) {
-                "getCookies" -> {
-                    val url = call.argument<String>("url") ?: ""
-                    result.success(CookieManager.getInstance().getCookie(url) ?: "")
-                }
-                "clearCookies" -> {
-                    CookieManager.getInstance().removeAllCookies(null)
-                    CookieManager.getInstance().flush()
-                    result.success(true)
-                }
-                else -> result.notImplemented()
-            }
-        }
-
-        MethodChannel(messenger, "ngmusic/share").setMethodCallHandler { call, result ->
-            when (call.method) {
-                "shareText" -> {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ngmusic/share")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "shareText") {
+                    result.notImplemented()
+                } else {
                     val text = call.argument<String>("text")
                     if (text.isNullOrBlank()) {
                         result.error("invalid_text", "Share text is empty", null)
                     } else {
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, text)
-                        }
-                        startActivity(Intent.createChooser(intent, null))
+                        val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                            .putExtra(Intent.EXTRA_TEXT, text)
+                        startActivity(Intent.createChooser(send, null))
                         result.success(null)
                     }
                 }
-                else -> result.notImplemented()
             }
-        }
+    }
 
-        playbackBridge = PlaybackBridge(this, messenger)
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ngmusic/share")
+            .setMethodCallHandler(null)
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    @Deprecated("Used by the Android document picker.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (!GroundPipeRuntime.onExportActivityResult(this, requestCode, resultCode, data)) {
+            @Suppress("DEPRECATION")
+            super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    fun requestProgressNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 710)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        GroundPipeRuntime.syncPlayback()
     }
 
     override fun onDestroy() {
-        playbackBridge?.release()
         super.onDestroy()
+        GroundPipeRuntime.detach(this)
     }
 }

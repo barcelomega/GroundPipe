@@ -15,6 +15,8 @@ class CachedTracksScreen extends StatefulWidget {
 }
 
 class _CachedTracksScreenState extends State<CachedTracksScreen> {
+  static const _queueId = 'cached';
+
   List<Track>? _cachedTracks;
   int? _totalSize;
   bool _isLoading = true;
@@ -44,17 +46,16 @@ class _CachedTracksScreenState extends State<CachedTracksScreen> {
 
   Future<void> _loadCachedTracks({bool backfill = false}) async {
     final lvm = _library;
-    final tracks = await lvm.getCachedTracks();
-    final size = await lvm.getCacheSize();
-    if (!mounted) return;
+    final revision = _cacheRevision;
+    final cache = await lvm.getCachedTracks();
+    if (!mounted || revision != _cacheRevision) return;
     setState(() {
-      _cachedTracks = tracks;
-      _totalSize = size;
+      _cachedTracks = cache.tracks;
+      _totalSize = cache.bytes;
       _isLoading = false;
     });
     if (!backfill) return;
-    final changed = await lvm.backfillCachedArtwork();
-    if (changed && mounted) await _loadCachedTracks();
+    await lvm.backfillCachedArtwork();
   }
 
   @override
@@ -97,7 +98,7 @@ class _CachedTracksScreenState extends State<CachedTracksScreen> {
 
                 if (confirm == true && mounted) {
                   await lvm.clearCache();
-                  if (mounted) {
+                  if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Cache cleared')),
                     );
@@ -122,6 +123,9 @@ class _CachedTracksScreenState extends State<CachedTracksScreen> {
     NgViewModel vm,
   ) {
     final cachedTracks = _cachedTracks ?? [];
+    final activeQueue = context.select<NgViewModel, bool>(
+      (vm) => vm.isActiveQueueId(_queueId),
+    );
 
     if (cachedTracks.isEmpty) {
       return Center(
@@ -160,10 +164,10 @@ class _CachedTracksScreenState extends State<CachedTracksScreen> {
         return TrackListItem(
           track: track,
           isLiked: lvm.isStagedLike(track.id),
+          highlightCurrentTrack: activeQueue,
           persistentArtwork: true,
           onTap: () {
-            vm.setQueueContext(cachedTracks);
-            vm.playTrack(track);
+            vm.playTrack(track, queue: cachedTracks, queueId: _queueId);
           },
           onLongPress: () => showTrackContextMenu(context, track),
         );

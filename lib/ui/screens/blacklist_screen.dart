@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../viewmodel/library_viewmodel.dart';
+import '../widgets/track_list_item.dart';
 
 class BlacklistScreen extends StatefulWidget {
   const BlacklistScreen({super.key});
@@ -101,13 +102,14 @@ class _BlacklistScreenState extends State<BlacklistScreen> {
               final trackId = item['track_id'] as String;
               final title = item['title'] as String?;
 
-              return ListTile(
+              return TrackRow(
+                key: ValueKey(trackId),
                 leading: Container(
-                  width: 40,
-                  height: 40,
+                  width: TrackRow.artworkSize,
+                  height: TrackRow.artworkSize,
                   decoration: BoxDecoration(
                     color: colorScheme.errorContainer,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(4),
                   ),
                   child: Icon(
                     Icons.block,
@@ -115,13 +117,14 @@ class _BlacklistScreenState extends State<BlacklistScreen> {
                     size: 20,
                   ),
                 ),
-                title: Text(title ?? 'Track #$trackId'),
-                subtitle: Text('ID: $trackId', style: const TextStyle(fontSize: 11)),
+                title: title ?? 'Track #$trackId',
+                subtitle: 'ID: $trackId',
                 trailing: IconButton(
+                  tooltip: 'Remove from blacklist',
                   icon: const Icon(Icons.remove_circle_outline),
                   onPressed: () async {
                     await lvm.removeFromBlacklist(trackId);
-                    setState(() {});
+                    if (mounted) setState(() {});
                   },
                 ),
               );

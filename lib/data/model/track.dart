@@ -1,11 +1,3 @@
-class TrackAward {
-  final String kind;
-  final String label;
-  final String date;
-
-  const TrackAward({required this.kind, required this.label, this.date = ''});
-}
-
 class Track {
   final String id;
   final String title;
@@ -17,42 +9,31 @@ class Track {
   final int audioType;
   String? mp3Url;
   String? score;
-  String? votes;
-
-  int? votesPending;
-
   String? listens;
-
-  String? downloads;
-  String? faves;
-  String? bpm;
-
-  String? uploaded;
-
-  String? fileInfo;
-
-  List<String> tags = [];
-
-  List<TrackAward> awards = [];
-
-  String? authorIcon;
   String? authorUrl;
 
   /// Absolute path to a locally cached full-size cover, when known.
   String? localCoverPath;
 
-  bool get hasLocalIcon {
-    if (iconUrl.isEmpty) return false;
-    if (iconUrl.startsWith('file:')) return true;
-    if (iconUrl.contains('://')) return false;
-    return iconUrl.startsWith('/') || _windowsPath.hasMatch(iconUrl);
-  }
+  bool get hasLocalIcon => localPathFrom(iconUrl) != null;
+  String get localIconPath => localPathFrom(iconUrl) ?? iconUrl;
 
-  String get localIconPath {
-    if (!iconUrl.startsWith('file:')) return iconUrl;
-    var plain = iconUrl.substring('file:'.length);
-    if (plain.startsWith('//')) plain = plain.substring(2);
-    return Uri.decodeComponent(plain);
+  static String? localPathFrom(String value) {
+    if (value.startsWith('file:')) {
+      final uri = Uri.tryParse(value);
+      if (uri == null) return null;
+      try {
+        return uri.toFilePath(
+            windows: uri.host.isNotEmpty ||
+                RegExp(r'^/[A-Za-z]:/').hasMatch(uri.path));
+      } on UnsupportedError {
+        return null;
+      }
+    }
+    return value.startsWith('/') && !value.startsWith('//') ||
+            _windowsPath.hasMatch(value)
+        ? value
+        : null;
   }
 
   static final _windowsPath = RegExp(r'^[A-Za-z]:[\\/]');
@@ -74,14 +55,6 @@ class Track {
     return 'https://${artist.trim().toLowerCase()}.newgrounds.com/audio';
   }
 
-  String? description;
-
-  String? descriptionHtml;
-
-  int? myVote;
-
-  String? license;
-
   String? peaksUrl;
 
   Track({
@@ -95,52 +68,63 @@ class Track {
     required this.audioType,
     this.mp3Url,
     this.score,
-    this.votes,
-    this.votesPending,
     this.listens,
-    this.downloads,
-    this.faves,
-    this.bpm,
     this.authorUrl,
     this.localCoverPath,
   });
+
+  /// Card data shared by the timeline and recommendation stores.
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'artist': artist,
+        'genre': genre,
+        'genreVerified': genreVerified,
+        'iconUrl': iconUrl,
+        'duration': duration,
+        'audioType': audioType,
+        'authorUrl': authorUrl,
+      };
+
+  factory Track.fromJson(Map<String, dynamic> item,
+      {bool legacyTimeline = false}) {
+    final genre = item['genre'] as String? ?? '';
+    return Track(
+      id: item['id'] as String,
+      title: item['title'] as String,
+      artist: item['artist'] as String,
+      genre: genre,
+      genreVerified: item['genreVerified'] as bool? ??
+          (legacyTimeline && genre.isNotEmpty),
+      iconUrl: item['iconUrl'] as String? ?? '',
+      duration: item['duration'] as int? ?? 0,
+      audioType: item['audioType'] as int? ?? 3,
+      authorUrl: item['authorUrl'] as String?,
+    );
+  }
 
   String? get _iconFolder {
     final numId = int.tryParse(id);
     return numId == null ? null : '${numId ~/ 1000}';
   }
 
-  String get aIconUrl {
-    if (hasLocalIcon) return iconUrl;
-    return previewIconUrl;
-  }
-
   /// The listing preview. Newgrounds' medium audio icon is the round disc
   /// variant, unlike the full square cover.
   String get previewIconUrl {
-    final icon = _remoteIconFrom(iconUrl);
-    if (icon != null) return icon;
+    final uri = Uri.tryParse(iconUrl);
+    if (uri?.host == 'aicon.ngfiles.com') {
+      // Historic submissions can have only a plain /882/882532.png icon.
+      return _artVariant(uri!, 'medium') ?? iconUrl;
+    }
     final folder = _iconFolder;
     if (folder == null) return iconUrl;
     return 'https://aicon.ngfiles.com/$folder/${id}_medium.webp';
   }
 
-  /// Reduced icon on Newgrounds, ignoring any cached local file.
-  String get remoteIconUrl => previewIconUrl;
-
-  List<String> get artworkUrls {
-    if (hasLocalIcon) return [iconUrl];
-    return remoteArtworkUrls;
-  }
-
   /// Remote artwork candidates even when [iconUrl] currently points at a
   /// cached file. Lets the UI recover from stale cache paths in the database.
   List<String> get remoteArtworkUrls {
-    final out = <String>[];
-    final icon = _remoteIconFrom(iconUrl);
-    final cover = _remoteCoverFrom(iconUrl);
-    if (icon != null) out.add(icon);
-    if (cover != null && !out.contains(cover)) out.add(cover);
+    final out = <String>{previewIconUrl, remoteCoverUrl};
     final folder = _iconFolder;
     if (folder != null) {
       for (final variant in [
@@ -152,47 +136,33 @@ class Track {
         '${id}_raw.png',
         '${id}_raw.jpg',
       ]) {
-        final url = 'https://aicon.ngfiles.com/$folder/$variant';
-        if (!out.contains(url)) out.add(url);
+        out.add('https://aicon.ngfiles.com/$folder/$variant');
       }
     }
-    if (iconUrl.contains('://') && !out.contains(iconUrl)) out.add(iconUrl);
-    return out;
+    if (!hasLocalIcon) out.add(iconUrl);
+    return out
+        .where((url) => url.startsWith('https://') || url.startsWith('http://'))
+        .toList();
   }
 
-  String? _remoteIconFrom(String source) {
-    if (!source.contains('aicon.ngfiles.com')) return null;
-    // Older submissions only have a plain icon (e.g. /882/882532.png); their
-    // medium/cover variants were never generated, so keep the original URL.
-    if (!RegExp(r'_(medium|small|full|cover)\.').hasMatch(source))
-      return source;
-    return source
-        .replaceAll('_cover.', '_medium.')
-        .replaceAll('_full.', '_medium.')
-        .replaceAll('_small.', '_medium.');
-  }
+  static final _variant = RegExp(r'_(medium|small|full|cover)\.(?=[^./]+$)');
 
-  String? _remoteCoverFrom(String source) {
-    if (!source.contains('aicon.ngfiles.com')) return null;
-    final cover = source
-        .replaceAll('_medium.', '_cover.')
-        .replaceAll('_full.', '_cover.')
-        .replaceAll('_small.', '_cover.');
-    return cover;
-  }
-
-  String get largeIconUrl => artworkUrls.isEmpty ? iconUrl : artworkUrls.first;
-
-  String get coverUrl {
-    final local = localCoverPath;
-    if (local != null && local.isNotEmpty) return local;
-    return remoteCoverUrl;
+  static String? _artVariant(Uri uri, String variant) {
+    if (!_variant.hasMatch(uri.path)) return null;
+    return uri
+        .replace(path: uri.path.replaceFirst(_variant, '_$variant.'))
+        .toString();
   }
 
   /// The full-size cover on Newgrounds, ignoring any cached local copy.
   String get remoteCoverUrl {
+    final uri = Uri.tryParse(iconUrl);
+    if (uri?.host == 'aicon.ngfiles.com') {
+      final cover = _artVariant(uri!, 'cover');
+      if (cover != null) return cover;
+    }
     final folder = _iconFolder;
-    if (folder == null) return largeIconUrl;
+    if (folder == null) return hasLocalIcon ? '' : iconUrl;
     return 'https://aicon.ngfiles.com/$folder/${id}_cover.webp';
   }
 

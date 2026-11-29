@@ -14,6 +14,16 @@ class NgGenre {
 }
 
 class NgAudioGenres {
+  static final _idByLabel = {
+    for (final group in groups)
+      for (final genre in group.genres) genre.label.toLowerCase(): genre.id,
+  };
+
+  static String idForStoredGenre(String genre) {
+    final value = genre.trim().toLowerCase();
+    return _idByLabel[value] ?? value;
+  }
+
   static const groups = <NgGenreGroup>[
     NgGenreGroup(label: 'Easy Listening', genres: [
       NgGenre(id: '3', label: 'Classical'),

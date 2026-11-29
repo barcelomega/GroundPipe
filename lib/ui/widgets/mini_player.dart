@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../screens/artist_screen.dart';
-import '../screens/player_screen_new.dart';
+import '../screens/player_screen.dart';
 import '../../viewmodel/ng_viewmodel.dart';
 import 'cache_pin_button.dart';
 import 'track_artwork.dart';
@@ -23,10 +23,6 @@ class MiniPlayer extends StatelessWidget {
     if (track == null) return const SizedBox.shrink();
 
     final colorScheme = Theme.of(context).colorScheme;
-    final duration = vm.duration;
-    final progress = (duration != null && duration.inMilliseconds > 0)
-        ? (vm.position.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0)
-        : 0.0;
 
     return Container(
       decoration: BoxDecoration(
@@ -42,7 +38,7 @@ class MiniPlayer extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           LinearProgressIndicator(
-            value: progress,
+            value: vm.playbackProgress,
             minHeight: 2,
             backgroundColor: Colors.transparent,
           ),
@@ -50,14 +46,17 @@ class MiniPlayer extends StatelessWidget {
             onTap: () {
               Navigator.push(
                 context,
-                MaterialPageRoute(builder: (_) => const PlayerScreen()),
+                MaterialPageRoute(
+                  settings: const RouteSettings(name: PlayerScreen.routeName),
+                  builder: (_) => const PlayerScreen(),
+                ),
               );
             },
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
               child: Row(
                 children: [
-                  TrackArtwork(track: track, size: 48, compact: true),
+                  TrackArtwork(track: track, size: 48),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(

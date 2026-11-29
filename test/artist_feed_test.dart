@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:ngmusic/data/model/author.dart';
 import 'package:ngmusic/data/model/track.dart';
 import 'package:ngmusic/data/repository/ng_repository.dart';
@@ -43,6 +45,25 @@ void main() {
   },
       skip: !const bool.fromEnvironment('RUN_NG_LIVE'),
       timeout: const Timeout(Duration(seconds: 90)));
+
+  test('live Newgrounds audio favorites continue with track metadata',
+      () async {
+    final repo = NgRepository();
+    final first = await repo.getFavoritesPage('8-bitek');
+    expect(first.next, contains('page=2'));
+    final second = await repo.getFavoritesPage('8-bitek', url: first.next);
+    final seen = first.tracks.map((track) => track.id).toSet();
+    expect(
+        second.tracks,
+        contains(predicate<Track>((track) =>
+            !seen.contains(track.id) &&
+            track.title.isNotEmpty &&
+            track.artist.isNotEmpty &&
+            (track.authorUrl ?? '').endsWith('.newgrounds.com') &&
+            track.genreVerified)));
+  },
+      skip: !const bool.fromEnvironment('RUN_NG_LIVE'),
+      timeout: const Timeout(Duration(seconds: 60)));
 
   test(
       'artist AJAX response parses sibling playback, artwork, score and next page',
@@ -143,14 +164,15 @@ void main() {
   });
 
   test('track genre comes from sidestats, never the song description', () {
-    expect(NgRepository().parseTrackGenre('''
+    expect(NgRepository().trackFromListenPage('1', '''
+      <meta property="og:title" content="Example">
       <div class="detail-description">An ambient track about space</div>
       <dl class="sidestats"><dt>Genre</dt><dd><a>Hip Hop - Modern</a></dd></dl>
-    '''), 'Hip Hop - Modern');
+    ''')!.genre, 'Hip Hop - Modern');
   });
 
   test('favorite audio pages parse IDs and AJAX next-page URL', () {
-    final (ids, next) = NgRepository().parseFavoriteAudioPage(r'''
+    final (tracks, next) = NgRepository().parseFavoriteAudioPage(r'''
       <ul class="itemlist alternating">
         <li><a href="https://www.newgrounds.com/audio/listen/123">Track</a>
             <a data-audio-playback="123"></a></li>
@@ -161,7 +183,7 @@ void main() {
         </script></li>
       </ul>
     ''');
-    expect(ids, ['123', '456']);
+    expect(tracks.map((track) => track.id), ['123', '456']);
     expect(next, 'https://8-bitek.newgrounds.com/favorites/audio?page=4');
   });
 
@@ -194,6 +216,17 @@ void main() {
         repo.parseAuthorFavoritesCount('<html><body></body></html>');
     expect(missing.count, isNull);
     expect(missing.isUnknown, isTrue);
+  });
+
+  test('a missing favorites list still has an unknown count', () async {
+    await http.runWithClient(() async {
+      final page = await NgRepository().getFavoritesPage('sample');
+      expect(page.tracks, isEmpty);
+      expect(page.count.isUnknown, isTrue);
+    }, () => MockClient((_) async => http.Response('''
+      <div class="favorites_ajax"><p>Unexpected response</p></div>
+      <ul class="itemlist alternating"></ul>
+    ''', 200)));
   });
 
   test(
@@ -295,6 +328,87 @@ void main() {
     await expectLater(feed.take(2), throwsException);
     expect(feed.emittedTracks, isEmpty);
     expect((await feed.take(2)).map((t) => t.id), ['2', '1']);
+  });
+
+  test('timeline marks only tracks absent before the latest refresh', () async {
+    const authors = [
+      Author(username: 'a', name: 'A'),
+      Author(username: 'b', name: 'B'),
+    ];
+    var updated = false;
+    var fail = false;
+    Future<(List<Track>, String?)> load(String artist, {int page = 1}) async {
+      if (artist == 'b' && fail) throw Exception('offline');
+      final ids = artist == 'a'
+          ? [if (updated) '70', '50', '30']
+          : [if (updated) '40', '20'];
+      return (ids.map((id) => song(id, artist)).toList(), null);
+    }
+
+    TimelineFeed restore(TimelineFeed feed) => TimelineFeed.fromJson(
+          authors: authors,
+          loadPage: load,
+          json: jsonDecode(jsonEncode(feed.toJson())) as Map<String, dynamic>,
+        );
+
+    final initial = TimelineFeed(authors: authors, loadPage: load);
+    expect((await initial.take(1)).single.id, '50');
+    expect(initial.isNewTrack('50'), false);
+
+    updated = true;
+    fail = true;
+    final refresh = TimelineFeed(
+        authors: authors, loadPage: load, previous: restore(initial));
+    await expectLater(refresh.take(1), throwsException);
+
+    fail = false;
+    expect((await refresh.take(1)).single.id, '70');
+    expect(refresh.isNewTrack('70'), true);
+    final later = await refresh.take(4);
+    expect(later.map((track) => track.id), ['50', '40', '30', '20']);
+    expect(
+        later.where((track) => refresh.isNewTrack(track.id)).single.id, '40');
+    expect(refresh.isNewTrack('70'), true);
+
+    final restored = restore(refresh);
+    expect(restored.isNewTrack('70'), false);
+    final unchanged =
+        TimelineFeed(authors: authors, loadPage: load, previous: restored);
+    final tracks = await unchanged.take(5);
+    expect(tracks.where((track) => unchanged.isNewTrack(track.id)), isEmpty);
+  });
+
+  test('dismissing timeline outlines also cancels pending marks', () async {
+    const authors = [Author(username: 'a', name: 'A')];
+    var latest = 1;
+    Future<(List<Track>, String?)> load(String artist, {int page = 1}) async =>
+        ([for (var id = latest; id > 0; id--) song('$id', artist)], null);
+
+    final initial = TimelineFeed(authors: authors, loadPage: load);
+    await initial.take(1);
+    latest = 2;
+    final refresh =
+        TimelineFeed(authors: authors, loadPage: load, previous: initial);
+    expect((await refresh.take(1)).single.id, '2');
+    expect(refresh.isNewTrack('2'), true);
+    refresh.dismissNewTracks();
+    expect(refresh.isNewTrack('2'), false);
+    expect(refresh.hasMore, true);
+
+    latest = 3;
+    final pending =
+        TimelineFeed(authors: authors, loadPage: load, previous: refresh);
+    final result = pending.take(1);
+    pending.dismissNewTracks();
+    expect((await result).single.id, '3');
+    expect(pending.isNewTrack('3'), false);
+
+    latest = 4;
+    final next =
+        TimelineFeed(authors: authors, loadPage: load, previous: pending);
+    expect((await next.take(1)).single.id, '4');
+    expect(next.isNewTrack('4'), true);
+    expect(next.isNewTrack('3'), false);
   });
 
   test('timeline author progress includes empty authors', () async {

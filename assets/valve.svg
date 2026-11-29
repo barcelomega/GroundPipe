@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Силуэт маховика вентиля</title>
+  <defs>
+    <path id="spoke" d="M233 106h46l-7 116h-32z"/>
+  </defs>
+
+  <g fill="#000" transform="rotate(24 256 256)">
+    <use href="#spoke" transform="rotate(60 256 256)"/>
+    <use href="#spoke" transform="rotate(180 256 256)"/>
+    <use href="#spoke" transform="rotate(300 256 256)"/>
+    <circle cx="256" cy="256" r="151" fill="none" stroke="#000" stroke-width="40"/>
+    <path fill-rule="evenodd" d="M256 209a47 47 0 1 0 0 94a47 47 0 1 0 0-94z
+      M256 229l24 14v26l-24 14-24-14v-26z"/>
+    <circle cx="256" cy="256" r="9"/>
+  </g>
+</svg>

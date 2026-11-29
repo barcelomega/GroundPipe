@@ -4,15 +4,14 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/model/track.dart';
-import '../data/model/ng_user.dart';
-import '../data/model/ng_audio_genres.dart';
+import '../data/repository/local_db.dart';
 import '../data/repository/ng_repository.dart';
-import '../data/repository/ng_auth.dart';
 import '../data/repository/cache_manager.dart';
 import '../data/repository/cover_failure_cache.dart';
 import '../data/repository/waveform_cache.dart';
 import '../data/repository/multi_genre_feed.dart';
 import '../player/ng_audio_handler.dart';
+import '../player/shuffle_session.dart';
 import 'authors_viewmodel.dart';
 import 'library_viewmodel.dart';
 
@@ -50,8 +49,8 @@ class NgViewModel extends ChangeNotifier {
     audioHandler.positionStream.listen((_) => notifyListeners());
     audioHandler.durationStream.listen((_) => notifyListeners());
 
-    audioHandler.onSkipToNext = () async => playNext();
-    audioHandler.onSkipToPrevious = () async => playPrev();
+    audioHandler.onSkipToNext = playNext;
+    audioHandler.onSkipToPrevious = playPrev;
     audioHandler.onToggleLike = _toggleCurrentTrackLike;
 
     _tabs[NgTab.featured]!.hasMore = true;
@@ -60,8 +59,7 @@ class NgViewModel extends ChangeNotifier {
     _tabs[NgTab.topRated]!.hasMore = true;
 
     loadTab(NgTab.featured);
-    _tryLoadUser();
-    _restorePlayerSettings();
+    unawaited(reloadPlayerSettings());
   }
 
   void _onAuthorsChanged() {
@@ -69,11 +67,14 @@ class NgViewModel extends ChangeNotifier {
     if (track != null && _authors!.isBlocked(track)) {
       _playGen++;
       currentTrack = null;
+      _shuffleSession = null;
       isLoadingTrack = false;
       audioHandler.stop();
       _lastNotificationLiked = false;
       unawaited(audioHandler.setLiked(false));
     }
+    _refreshQueue();
+    _syncSkipControls();
     notifyListeners();
   }
 
@@ -124,6 +125,9 @@ class NgViewModel extends ChangeNotifier {
   final _genreFeeds = <NgTab, MultiGenreFeed>{};
 
   TabState stateOf(NgTab tab) => _tabs[tab]!;
+  int _filterGeneration = 0;
+  String tabQueueId(NgTab tab) => 'discover:${tab.name}:$_filterGeneration';
+  String get searchQueueId => 'discover:search:$_lastQuery';
 
   Track? currentTrack;
   bool isLoadingTrack = false;
@@ -133,10 +137,12 @@ class NgViewModel extends ChangeNotifier {
   bool get isPlaying => audioHandler.isPlaying;
   Duration get position => audioHandler.position;
   Duration? get duration => audioHandler.duration;
-  NgProcessingState get processingState => audioHandler.processingState;
+  double get playbackProgress {
+    final total = duration?.inMilliseconds ?? 0;
+    return total > 0 ? (position.inMilliseconds / total).clamp(0.0, 1.0) : 0;
+  }
 
-  NgUser? currentUser;
-  bool isLoadingUser = false;
+  NgProcessingState get processingState => audioHandler.processingState;
 
   List<Track> searchResults = [];
   bool isSearching = false;
@@ -151,6 +157,7 @@ class NgViewModel extends ChangeNotifier {
   bool get searchHasMore => _searchHasMore;
 
   void setActiveTab(NgTab tab) {
+    if (tab == _activeTab) return;
     _activeTab = tab;
     loadTab(tab);
   }
@@ -172,6 +179,7 @@ class NgViewModel extends ChangeNotifier {
       if (generation != s.generation) return;
       final seen = <String>{};
       s.tracks = page.tracks.where((t) => seen.add(t.id)).toList();
+      _appendQueuePage(tabQueueId(tab), s.tracks);
       s.offset = page.nextOffset;
       s.hasMore = page.hasMore;
       s.isLoading = false;
@@ -206,8 +214,9 @@ class NgViewModel extends ChangeNotifier {
       final more = page.tracks;
       if (more.isNotEmpty) {
         final ids = s.tracks.map((t) => t.id).toSet();
-        final fresh = more.where((t) => !ids.contains(t.id)).toList();
+        final fresh = more.where((t) => ids.add(t.id)).toList();
         s.tracks = [...s.tracks, ...fresh];
+        _appendQueuePage(tabQueueId(tab), fresh);
       }
     } catch (e) {
       if (generation != s.generation) return;
@@ -252,7 +261,7 @@ class NgViewModel extends ChangeNotifier {
 
   Future<({List<Track> tracks, int nextOffset, bool hasMore})> _fetchForTabPage(
       NgTab tab, int offset) async {
-    final selectedIds = _selectedGenreIds;
+    final selectedIds = multiGenres;
     if (selectedIds.isEmpty) {
       final received = await _fetchForTab(tab, offset);
       return (
@@ -270,12 +279,6 @@ class NgViewModel extends ChangeNotifier {
       hasMore: feed.hasMore,
     );
   }
-
-  Set<String> get _selectedGenreIds => multiGenres.isNotEmpty
-      ? multiGenres
-      : genre == null
-          ? const <String>{}
-          : <String>{genre!.id};
 
   GenreSort get _genreSort => switch (filterSort) {
         'score' => GenreSort.score,
@@ -297,7 +300,6 @@ class NgViewModel extends ChangeNotifier {
     return feed;
   }
 
-  NgGenre? genre;
   Set<String> multiGenres = {};
 
   // Filter parameters
@@ -305,42 +307,6 @@ class NgViewModel extends ChangeNotifier {
   String? filterArtistType = 'approved';
   String? filterAfter;
   String? filterBefore;
-
-  void setGenre(NgGenre? g) {
-    final sameGenre = genre?.id == g?.id;
-    if (sameGenre && (g != null || multiGenres.isEmpty)) return;
-    genre = g;
-    multiGenres.clear(); // Clear multi-genre when using single genre
-    if (g != null) multiGenres.add(g.id);
-    _resetTabs();
-    loadTab(_activeTab);
-  }
-
-  void setMultiGenres(Set<String> genres) {
-    if (genres.isEmpty) {
-      genre = null;
-      multiGenres.clear();
-    } else {
-      multiGenres = Set.from(genres);
-      genre = null; // Clear single genre when using multi
-    }
-    _resetTabs();
-    loadTab(_activeTab);
-  }
-
-  void setFilters({
-    String? sort,
-    String? artistType,
-    String? after,
-    String? before,
-  }) {
-    filterSort = sort;
-    filterArtistType = artistType;
-    filterAfter = after;
-    filterBefore = before;
-    _resetTabs();
-    loadTab(_activeTab);
-  }
 
   /// Applies every Discover filter in one step so the tab is loaded only once.
   void applyDiscoverFilters({
@@ -351,17 +317,12 @@ class NgViewModel extends ChangeNotifier {
     String? before,
     NgTab? tab,
   }) {
-    if (genres.isEmpty) {
-      genre = null;
-      multiGenres.clear();
-    } else {
-      multiGenres = Set.from(genres);
-      genre = null;
-    }
+    multiGenres = Set.of(genres);
     filterSort = sort;
     filterArtistType = artistType;
     filterAfter = after;
     filterBefore = before;
+    _filterGeneration++;
     _resetTabs();
     final target = tab ?? _activeTab;
     _activeTab = target;
@@ -411,6 +372,7 @@ class NgViewModel extends ChangeNotifier {
         searchResults = found.where((t) => seen.add(t.id)).toList();
         _searchHasMore = found.isNotEmpty;
       }
+      _appendQueuePage(searchQueueId, searchResults);
     } catch (e) {
       if (gen == _searchGen) searchError = _errText(e, 'Ошибка поиска');
     } finally {
@@ -435,6 +397,7 @@ class NgViewModel extends ChangeNotifier {
       final seen = searchResults.map((t) => t.id).toSet();
       final fresh = more.where((t) => seen.add(t.id)).toList();
       searchResults = [...searchResults, ...fresh];
+      _appendQueuePage(searchQueueId, fresh);
       _searchHasMore = more.isNotEmpty && fresh.isNotEmpty;
     } catch (_) {
       // Keep the current page visible; stop the sentinel from retrying
@@ -462,46 +425,62 @@ class NgViewModel extends ChangeNotifier {
 
   bool get isInSearch => _lastQuery.isNotEmpty;
 
-  Future<void> _tryLoadUser() async {
-    if (!await NgAuth.isLoggedIn()) return;
-    await fetchUser();
+  // The player owns the snapshot. Index it by NG ID so overlapping pages
+  // can be merged in page order without scanning the whole playing queue.
+  Map<String, Track> _contextTracks = {};
+  List<Track> _queue = const [];
+  Object? _queueId;
+  ShuffleSession? _shuffleSession;
+
+  /// Whether [tracks] is the queue the player is currently moving through.
+  ///
+  /// A [queueId] identifies the list itself, so pagination can append tracks
+  /// without making that list look inactive. Without an ID, compare the track
+  /// IDs in order because lists build new objects on every frame.
+  bool isActiveQueue(List<Track> tracks, {Object? queueId}) {
+    if (queueId != null) return isActiveQueueId(queueId);
+    return _sameQueue(tracks);
   }
 
-  Future<void> fetchUser() async {
-    isLoadingUser = true;
-    notifyListeners();
-    try {
-      final username = await NgAuth.getUsername();
-      if (username != null && username.isNotEmpty && username != 'unknown') {
-        currentUser = await _repo.getUserProfile(username);
-      } else {
-        currentUser = await _repo.getCurrentUser();
-      }
-    } finally {
-      isLoadingUser = false;
-      notifyListeners();
+  /// Whether the list identified by [queueId] owns the current queue.
+  bool isActiveQueueId(Object? queueId) =>
+      queueId != null && queueId == _queueId;
+
+  bool _sameQueue(List<Track> tracks) {
+    if (tracks.length != _queue.length) return false;
+    for (var i = 0; i < tracks.length; i++) {
+      if (tracks[i].id != _queue[i].id) return false;
     }
+    return true;
   }
 
-  Future<void> logout() async {
-    await NgAuth.logout();
-    currentUser = null;
-    notifyListeners();
+  void _refreshQueue() {
+    _queue = _contextTracks.values
+        .where((t) => _authors?.isBlocked(t) != true)
+        .toList();
+    _shuffleSession?.updateQueue(_queue);
   }
 
-  Future<bool?> setFollow(String artist, bool follow) =>
-      _repo.setFollow(artist, follow);
+  /// A page arriving from a network list extends only that list's queue.
+  /// It is not a manual selection: keep playback and Back/Forward history.
+  void extendQueue(Object queueId, Iterable<Track> page) {
+    if (_appendQueuePage(queueId, page)) notifyListeners();
+  }
 
-  Future<bool?> getFollowStatus(String artist) => _repo.getFollowStatus(artist);
-
-  List<Track>? _contextTracks;
-
-  /// Returns the current queue context (null if no queue)
-  List<Track>? get queueContext =>
-      _contextTracks?.where((t) => _authors?.isBlocked(t) != true).toList();
-
-  void setQueueContext(List<Track>? tracks) {
-    _contextTracks = tracks;
+  bool _appendQueuePage(Object queueId, Iterable<Track> page) {
+    if (!isActiveQueueId(queueId)) return false;
+    final previousLength = _queue.length;
+    for (final track in page) {
+      if (_contextTracks.containsKey(track.id) ||
+          _library?.isBlacklisted(track.id) == true ||
+          _authors?.isBlocked(track) == true) continue;
+      _contextTracks[track.id] = track;
+      _queue.add(track);
+      _shuffleSession?.addTrack(track);
+    }
+    if (_queue.length == previousLength) return false;
+    _syncSkipControls();
+    return true;
   }
 
   String _errText(Object e, String prefix) => e is NgSiteDownException
@@ -531,20 +510,25 @@ class NgViewModel extends ChangeNotifier {
 
   bool _disposed = false;
 
-  Future<void> _restorePlayerSettings() async {
+  Future<void> reloadPlayerSettings() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      _shuffle = prefs.getBool(_kPlayerShuffle) ?? _shuffle;
-      final repeat = prefs.getInt(_kPlayerRepeat);
-      if (repeat != null && repeat >= 0 && repeat <= 2) _repeat = repeat;
+      final savedShuffle = prefs.getBool(_kPlayerShuffle) ?? false;
+      if (savedShuffle != _shuffle) _setShuffle(savedShuffle);
+      final repeat = prefs.getInt(_kPlayerRepeat) ?? 0;
+      _repeat = repeat >= 0 && repeat <= 2 ? repeat : 0;
       _playbackSpeed = (prefs.getDouble(_kPlayerSpeed) ?? 1.0).clamp(0.2, 3.0);
-      _playbackPitch = (prefs.getDouble(_kPlayerPitch) ?? 0.0).clamp(-12.0, 12.0);
+      _playbackPitch =
+          (prefs.getDouble(_kPlayerPitch) ?? 0.0).clamp(-12.0, 12.0);
       _speedPitchChained = prefs.getBool(_kPlayerSpeedPitchChained) ?? false;
       // Push the restored values to the audio engine. Without this the sliders
       // show the saved speed/pitch but playback keeps the defaults.
       unawaited(audioHandler.setSpeed(_playbackSpeed));
       unawaited(audioHandler.setPitch(_playbackPitch));
-      if (!_disposed) notifyListeners();
+      if (!_disposed) {
+        _syncSkipControls();
+        notifyListeners();
+      }
     } catch (_) {
       // Preferences are best-effort; keep the defaults.
     }
@@ -564,13 +548,22 @@ class NgViewModel extends ChangeNotifier {
   }
 
   void toggleShuffle() {
-    _shuffle = !_shuffle;
+    _setShuffle(!_shuffle);
+    _syncSkipControls();
     unawaited(_persistPlayerSettings());
     notifyListeners();
   }
 
+  void _setShuffle(bool enabled) {
+    _shuffle = enabled;
+    final current = currentTrack;
+    _shuffleSession =
+        enabled && current != null ? ShuffleSession(current, _queue) : null;
+  }
+
   void cycleRepeat() {
     _repeat = (_repeat + 1) % 3;
+    _syncSkipControls();
     unawaited(_persistPlayerSettings());
     notifyListeners();
   }
@@ -578,7 +571,8 @@ class NgViewModel extends ChangeNotifier {
   void setPlaybackSpeed(double speed) {
     _playbackSpeed = speed.clamp(0.2, 3.0);
     if (_speedPitchChained) {
-      _playbackPitch = ((math.log(_playbackSpeed) / math.ln2) * 12).clamp(-12.0, 12.0);
+      _playbackPitch =
+          ((math.log(_playbackSpeed) / math.ln2) * 12).clamp(-12.0, 12.0);
     }
     unawaited(audioHandler.setSpeed(_playbackSpeed));
     if (_speedPitchChained) {
@@ -591,7 +585,8 @@ class NgViewModel extends ChangeNotifier {
   void setPlaybackPitch(double semitones) {
     _playbackPitch = semitones.clamp(-12.0, 12.0);
     if (_speedPitchChained) {
-      _playbackSpeed = (math.pow(2.0, _playbackPitch / 12) as double).clamp(0.2, 3.0);
+      _playbackSpeed =
+          (math.pow(2.0, _playbackPitch / 12) as double).clamp(0.2, 3.0);
     }
     unawaited(audioHandler.setPitch(_playbackPitch));
     if (_speedPitchChained) {
@@ -607,24 +602,95 @@ class NgViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  List<Track> get _allTracks {
-    final tracks = _contextTracks ??
-        (isInSearch ? searchResults : _tabs[_activeTab]!.tracks);
-    return tracks.where((t) => _authors?.isBlocked(t) != true).toList();
+  int _playGen = 0;
+  int _gainRevision = 0;
+  int? _trackGainDb;
+  int? get trackGainDb => _trackGainDb;
+
+  Future<void> setTrackGain(String trackId, int gainDb) async {
+    if (currentTrack?.id != trackId ||
+        _trackGainDb == null ||
+        gainDb == _trackGainDb) return;
+    RangeError.checkValueInInterval(
+        gainDb, LocalDb.minTrackGainDb, LocalDb.maxTrackGainDb);
+    final gen = _playGen;
+    final revision = ++_gainRevision;
+    try {
+      await Future.wait([
+        LocalDb.instance.setTrackGain(trackId, gainDb),
+        _applyTrackGain(trackId, gainDb),
+      ]);
+    } catch (_) {
+      // Recover the committed setting only if this edit is still on screen.
+      if (!_disposed && gen == _playGen && revision == _gainRevision) {
+        await reloadTrackGain();
+      }
+      rethrow;
+    }
   }
 
-  int _playGen = 0;
+  Future<void> reloadTrackGain() async {
+    final id = currentTrack?.id;
+    if (id == null || _trackGainDb == null) return;
+    final gen = _playGen;
+    final revision = ++_gainRevision;
+    final gainDb = await LocalDb.instance.getTrackGain(id);
+    if (_disposed || gen != _playGen || revision != _gainRevision) return;
+    await _applyTrackGain(id, gainDb);
+  }
 
-  Future<void> playTrack(Track track) async {
+  Future<void> _applyTrackGain(String id, int gainDb) {
+    _trackGainDb = gainDb;
+    notifyListeners();
+    return audioHandler.setTrackGain(id, gainDb);
+  }
+
+  Future<Track?> resolveLinkedTrack(String id) async {
+    // A cold-start intent can arrive before LibraryViewModel finishes loading.
+    if (await LocalDb.instance.isBlacklisted(id)) return null;
+    if (currentTrack?.id == id) return currentTrack;
+    return await CacheManager.instance.getPinnedTrack(id) ??
+        await _repo.getTrackById(id);
+  }
+
+  Future<void> playTrack(
+    Track track, {
+    List<Track>? queue,
+    Object? queueId,
+  }) async {
     if (_authors?.isBlocked(track) == true) return;
-    if (currentTrack?.id == track.id &&
+    final previousQueue = _queue;
+    final previousQueueId = _queueId;
+    final tracks =
+        queue ?? (isInSearch ? searchResults : _tabs[_activeTab]!.tracks);
+    _contextTracks = {for (final item in tracks) item.id: item};
+    _queueId = queueId;
+    _shuffleSession = null;
+    _refreshQueue();
+    // A stable list ID survives pagination and refreshes. Without one, the
+    // queue content is the only identity available.
+    final sameQueue = queueId != null
+        ? queueId == previousQueueId
+        : _sameQueue(previousQueue);
+    if (_shuffle) _shuffleSession = ShuffleSession(track, _queue);
+    // Re-selecting the current track in the same list keeps it playing.
+    // Selecting it from another list restarts it there.
+    if (sameQueue &&
+        currentTrack?.id == track.id &&
         !isLoadingTrack &&
         audioHandler.isPlaying) {
+      _syncSkipControls();
       notifyListeners();
       return;
     }
+    await _startTrack(track);
+  }
+
+  Future<void> _startTrack(Track track) async {
     final gen = ++_playGen;
     currentTrack = track;
+    _syncSkipControls();
+    _trackGainDb = null;
     _syncNotificationLike();
     isLoadingTrack = true;
     playError = null;
@@ -646,65 +712,29 @@ class NgViewModel extends ChangeNotifier {
       final cachedPath = await CacheManager.instance.getCachedPath(track.id);
       final cachedArtwork =
           await CacheManager.instance.getCachedArtworkPath(track.id);
-      final cachedIcon =
-          await CacheManager.instance.getCachedIconPath(track.id);
+      if (gen != _playGen) return;
+      track.localCoverPath = cachedArtwork;
+      if (cachedArtwork != null) notifyListeners();
 
-      // Attach local art to the track itself. The mini player can then show
-      // it synchronously instead of waiting for another cache lookup.
-      if (cachedArtwork != null) track.localCoverPath = cachedArtwork;
-      if (cachedIcon != null) {
-        track.iconUrl = cachedIcon;
-      } else if (cachedArtwork != null && !track.hasLocalIcon) {
-        track.iconUrl = cachedArtwork;
+      final url = cachedPath == null
+          ? await _repo.getMp3Url(track)
+          : Uri.file(cachedPath).toString();
+      if (gen != _playGen) return;
+      if (url == null || url.isEmpty) {
+        playError = 'No audio URL available';
+        return;
       }
-      if (cachedArtwork != null || cachedIcon != null) notifyListeners();
-
-      final artworkUri = cachedArtwork != null
-          ? Uri.file(cachedArtwork)
-          : Uri.tryParse(track.coverUrl);
-      if (cachedPath != null) {
-        // Use cached file
-        await audioHandler.playUrl(
-          'file://$cachedPath',
+      final gainDb = await LocalDb.instance.getTrackGain(track.id);
+      if (gen != _playGen) return;
+      _trackGainDb = gainDb;
+      await audioHandler.playUrl(url,
+          trackId: track.id,
+          gainDb: gainDb,
           title: track.title,
           artist: track.artist,
-          artworkUri: artworkUri,
-        );
-        if (gen != _playGen) {
-          try {
-            await audioHandler.stop();
-          } catch (_) {}
-          return;
-        }
-      } else {
-        // Stream from network
-        if (track.mp3Url == null || track.mp3Url!.isEmpty) {
-          await _repo.enrichTrack(track);
-          // Notify listeners to update UI with enriched data (e.g., peaksUrl)
-          if (gen == _playGen) {
-            notifyListeners();
-          }
-        }
-        if (gen != _playGen) return;
-
-        final url = track.mp3Url;
-        if (url == null || url.isEmpty) {
-          playError = 'Не удалось найти ссылку на трек';
-        } else {
-          await audioHandler.playUrl(
-            url,
-            title: track.title,
-            artist: track.artist,
-            artworkUri: artworkUri,
-          );
-          if (gen != _playGen) {
-            try {
-              await audioHandler.stop();
-            } catch (_) {}
-            return;
-          }
-        }
-      }
+          artworkUri: cachedArtwork != null
+              ? Uri.file(cachedArtwork)
+              : Uri.tryParse(track.remoteCoverUrl));
     } catch (e) {
       if (gen == _playGen) playError = _errText(e, 'Ошибка воспроизведения');
     } finally {
@@ -719,6 +749,7 @@ class NgViewModel extends ChangeNotifier {
     if (audioHandler.isPlaying) {
       audioHandler.pause();
     } else {
+      _lastCompletedId = null;
       audioHandler.play();
     }
     notifyListeners();
@@ -729,7 +760,9 @@ class NgViewModel extends ChangeNotifier {
   String? _lastCompletedId;
 
   void _onTrackCompleted() {
-    if (currentTrack == null || _lastCompletedId == currentTrack!.id) return;
+    if (isLoadingTrack ||
+        currentTrack == null ||
+        _lastCompletedId == currentTrack!.id) return;
     if (_repeat == 2) {
       audioHandler.seek(Duration.zero);
       audioHandler.play();
@@ -737,61 +770,48 @@ class NgViewModel extends ChangeNotifier {
       return;
     }
     _lastCompletedId = currentTrack!.id;
+    unawaited(playNext());
+  }
+
+  int get _queueIndex => _queue.indexWhere((t) => t.id == currentTrack?.id);
+
+  Track? get _sequentialNext {
+    if (currentTrack == null || _queue.isEmpty) return null;
+    final next = _queueIndex + 1;
+    if (next < _queue.length) return _queue[next];
+    return _repeat == 1 ? _queue.first : null;
+  }
+
+  Future<void> playNext() async {
+    final next = _shuffle
+        ? _shuffleSession?.next(repeatAll: _repeat == 1)
+        : _sequentialNext;
+    if (next != null) await _startTrack(next);
+  }
+
+  Future<void> playPrev() async {
     if (_shuffle) {
-      _playRandom();
-      return;
-    }
-    final list = _allTracks;
-    final idx = list.indexWhere((t) => t.id == currentTrack!.id);
-    if (idx != -1 && idx + 1 < list.length) {
-      playTrack(list[idx + 1]);
-    } else if (_repeat == 1 && list.isNotEmpty) {
-      playTrack(list.first);
+      final previous = _shuffleSession?.previous();
+      if (previous != null) await _startTrack(previous);
+    } else {
+      final index = _queueIndex;
+      if (index > 0) await _startTrack(_queue[index - 1]);
     }
   }
 
-  void _playRandom() {
-    final list = _allTracks;
-    if (list.length <= 1) return;
-    final rng = math.Random();
-    Track next;
-    do {
-      next = list[rng.nextInt(list.length)];
-    } while (next.id == currentTrack?.id && list.length > 1);
-    playTrack(next);
-  }
+  bool hasPrev() =>
+      _shuffle ? _shuffleSession?.hasPrevious == true : _queueIndex > 0;
+  bool hasNext() => _shuffle
+      ? _shuffleSession?.hasNext(repeatAll: _repeat == 1) == true
+      : _sequentialNext != null;
 
-  void playNext() {
-    if (_shuffle) {
-      _playRandom();
-      return;
-    }
-    final list = _allTracks;
-    final idx = list.indexWhere((t) => t.id == currentTrack?.id);
-    if (idx != -1 && idx + 1 < list.length) {
-      playTrack(list[idx + 1]);
-    } else if (_repeat == 1 && list.isNotEmpty) {
-      playTrack(list.first);
-    }
-  }
-
-  void playPrev() {
-    final list = _allTracks;
-    final idx = list.indexWhere((t) => t.id == currentTrack?.id);
-    if (idx > 0) playTrack(list[idx - 1]);
-  }
-
-  bool hasPrev() {
-    final idx = _allTracks.indexWhere((t) => t.id == currentTrack?.id);
-    return idx > 0;
-  }
-
-  bool hasNext() {
-    if (_shuffle || _repeat == 1) return _allTracks.length > 1;
-    if (_repeat == 2) return true;
-    final list = _allTracks;
-    final idx = list.indexWhere((t) => t.id == currentTrack?.id);
-    return idx != -1 && idx + 1 < list.length;
+  ({bool previous, bool next})? _lastSkipControls;
+  void _syncSkipControls() {
+    final controls = (previous: hasPrev(), next: hasNext());
+    if (controls == _lastSkipControls) return;
+    _lastSkipControls = controls;
+    unawaited(audioHandler.setSkipControls(
+        previous: controls.previous, next: controls.next));
   }
 
   @override

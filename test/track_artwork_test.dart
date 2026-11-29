@@ -59,10 +59,10 @@ void main() {
       iconUrl: '/cache/1_icon.webp',
       localCoverPath: '/cache/1_cover.webp',
     );
-    expect(cached.coverUrl, '/cache/1_cover.webp');
+    expect(cached.localCoverPath, '/cache/1_cover.webp');
     expect(cached.remoteCoverUrl,
         'https://aicon.ngfiles.com/1629/1629574_cover.webp');
-    expect(cached.remoteIconUrl,
+    expect(cached.previewIconUrl,
         'https://aicon.ngfiles.com/1629/1629574_medium.webp');
   });
 
@@ -70,19 +70,19 @@ void main() {
     final enriched = track(
       iconUrl: 'https://aicon.ngfiles.com/1629/1629574_full.webp?f=1',
     );
-    expect(enriched.aIconUrl,
-        'https://aicon.ngfiles.com/1629/1629574_medium.webp?f=1');
     expect(enriched.previewIconUrl,
         'https://aicon.ngfiles.com/1629/1629574_medium.webp?f=1');
     expect(enriched.remoteCoverUrl,
-        'https://aicon.ngfiles.com/1629/1629574_cover.webp');
+        'https://aicon.ngfiles.com/1629/1629574_cover.webp?f=1');
+    expect(enriched.remoteArtworkUrls,
+        contains('https://aicon.ngfiles.com/1629/1629574_raw.png'));
   });
 
   test('cached listing preview does not replace the full-size cover', () {
     final cachedPreview = track(iconUrl: '/cache/1629574_icon.webp');
 
-    expect(cachedPreview.aIconUrl, '/cache/1629574_icon.webp');
-    expect(cachedPreview.coverUrl,
+    expect(cachedPreview.localIconPath, '/cache/1629574_icon.webp');
+    expect(cachedPreview.remoteCoverUrl,
         'https://aicon.ngfiles.com/1629/1629574_cover.webp');
   });
 
@@ -104,7 +104,7 @@ void main() {
     cache.debugSetArtworkDirectories(
       permanent: permanent.path,
       temporary: temporary.path,
-      legacy: legacy.path,
+      pins: legacy.path,
     );
     addTearDown(cache.debugSetArtworkDirectories);
 
@@ -127,7 +127,7 @@ void main() {
     cache.debugSetArtworkDirectories(
       permanent: permanent.path,
       temporary: temporary.path,
-      legacy: legacy.path,
+      pins: legacy.path,
     );
     addTearDown(cache.debugSetArtworkDirectories);
 
@@ -141,11 +141,10 @@ void main() {
       audioType: 3,
     );
 
-    final saved = await cache.cachePermanentTrackIcon(local);
+    final saved = await cache.resolveTrackIcon(local, persistent: true);
     expect(saved, p.join(permanent.path, 'local-track_icon.png'));
     expect(File(saved!).existsSync(), isTrue);
     expect(cache.knownIconPath(local.id), saved);
-    expect(await cache.getCachedIconPath(local.id), saved);
   });
 
   testWidgets('a cached icon is rendered on the first frame', (tester) async {
@@ -165,14 +164,15 @@ void main() {
       ChangeNotifierProvider<LibraryViewModel>(
         create: (_) => _Library(),
         child: MaterialApp(
-          home: TrackArtwork(track: remote, size: 48, compact: true),
+          home: TrackArtwork(track: remote, size: 48),
         ),
       ),
     );
 
     expect(cache.knownIconPath(remote.id), icon.path);
     final image = tester.widget<Image>(find.byType(Image));
-    expect(image.image, isA<FileImage>());
+    final resized = image.image as ResizeImage;
+    expect((resized.imageProvider as FileImage).file.path, icon.path);
     expect(find.byType(CachedNetworkImage), findsNothing);
   });
 }

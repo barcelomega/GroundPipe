@@ -1,0 +1,837 @@
+import 'package:flutter/material.dart';
+import '../../viewmodel/authors_viewmodel.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../data/model/track.dart';
+import '../../data/model/newgrounds_link.dart';
+import '../newgrounds_links.dart';
+import '../widgets/genre_selector.dart';
+import '../../viewmodel/ng_viewmodel.dart';
+import '../../viewmodel/library_viewmodel.dart';
+import '../widgets/ng_drawer.dart';
+import '../widgets/track_context_menu.dart';
+import '../widgets/track_list_item.dart';
+import 'captcha_bypass_screen.dart';
+
+class DiscoverScreen extends StatefulWidget {
+  const DiscoverScreen({super.key});
+
+  @override
+  State<DiscoverScreen> createState() => _DiscoverScreenState();
+}
+
+class _DiscoverScreenState extends State<DiscoverScreen>
+    with SingleTickerProviderStateMixin {
+  static const _tabs = [NgTab.featured, NgTab.latest, NgTab.popular];
+  late TabController _tabController;
+  final _searchController = TextEditingController();
+  final _searchFocusNode = FocusNode();
+  String _currentQuery = '';
+  bool _isSearchMode = false;
+  List<String> _searchHistory = [];
+
+  // Filter parameters
+  String _filterRange = 'all';
+  String _filterSort = 'date';
+  Set<String> _filterGenres = {}; // Multiple genres
+  String _filterArtistType = 'approved';
+  DateTime? _filterAfter;
+  DateTime? _filterBefore;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: _tabs.length, vsync: this)
+      ..addListener(_onTabChanged);
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    _searchController.dispose();
+    _searchFocusNode.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSearchHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _searchHistory = prefs.getStringList('search_history') ?? [];
+    });
+  }
+
+  Future<void> _saveSearchHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('search_history', _searchHistory);
+  }
+
+  void _addToSearchHistory(String query) {
+    if (query.trim().isEmpty) return;
+
+    setState(() {
+      _searchHistory.remove(query); // Remove if exists
+      _searchHistory.insert(0, query); // Add to front
+      if (_searchHistory.length > 10) {
+        _searchHistory = _searchHistory.sublist(0, 10); // Keep only last 10
+      }
+    });
+    _saveSearchHistory();
+  }
+
+  void _enterSearchMode() {
+    _loadSearchHistory();
+    setState(() {
+      _isSearchMode = true;
+    });
+    _searchFocusNode.requestFocus();
+  }
+
+  void _exitSearchMode() {
+    _searchFocusNode.unfocus();
+    setState(() {
+      _isSearchMode = false;
+      _searchController.clear();
+      _currentQuery = '';
+    });
+
+    final vm = context.read<NgViewModel>();
+    vm.clearSearch();
+  }
+
+  void _onTabChanged() {
+    context.read<NgViewModel>().setActiveTab(_tabs[_tabController.index]);
+  }
+
+  void _search() {
+    final vm = context.read<NgViewModel>();
+    final query = _searchController.text.trim();
+    _searchFocusNode.unfocus();
+
+    final link = NewgroundsLink.parse(query);
+    if (link != null) {
+      vm.clearSearch();
+      setState(() => _currentQuery = '');
+      openNewgroundsLink(context, link);
+      return;
+    }
+    if (query.isEmpty) {
+      vm.clearSearch();
+      vm.reloadTab(_tabs[_tabController.index]);
+    } else {
+      vm.search(query);
+    }
+    setState(() => _currentQuery = query);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    return PopScope(
+      canPop: !_isSearchMode,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && _isSearchMode) _exitSearchMode();
+      },
+      child: Scaffold(
+        backgroundColor: colorScheme.surface,
+        drawer: _isSearchMode ? null : const NgDrawer(),
+        appBar: _isSearchMode
+            ? AppBar(
+                leading: IconButton(
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: _exitSearchMode,
+                ),
+                title: TextField(
+                  controller: _searchController,
+                  focusNode: _searchFocusNode,
+                  decoration: const InputDecoration(
+                    hintText: 'Search tracks or paste a link',
+                    border: InputBorder.none,
+                  ),
+                  onChanged: (_) => setState(() {}),
+                  textInputAction: TextInputAction.search,
+                  onSubmitted: (query) {
+                    if (query.trim().isNotEmpty) {
+                      _addToSearchHistory(query.trim());
+                      _search();
+                    }
+                  },
+                ),
+                actions: [
+                  if (_searchController.text.isNotEmpty)
+                    IconButton(
+                      icon: const Icon(Icons.clear),
+                      onPressed: () {
+                        _searchController.clear();
+                        context.read<NgViewModel>().clearSearch();
+                        setState(() => _currentQuery = '');
+                        _searchFocusNode.requestFocus();
+                      },
+                    ),
+                ],
+              )
+            : null,
+        body: _isSearchMode
+            ? (_currentQuery.isEmpty
+                ? _buildSearchHistory(context)
+                : _buildSearchResults(context))
+            : NestedScrollView(
+                floatHeaderSlivers: true,
+                headerSliverBuilder: (context, innerBoxIsScrolled) {
+                  return [
+                    // Normal AppBar with tabs
+                    SliverAppBar(
+                      title: const Text('Discover'),
+                      floating: true,
+                      pinned: true,
+                      snap: false,
+                      forceElevated: innerBoxIsScrolled,
+                      actions: [
+                        IconButton(
+                          tooltip: 'Filter & Sort',
+                          icon: GenreFilterIcon(
+                            selectedCount: _filterGenres.length,
+                          ),
+                          onPressed: () => _showFilterDialog(context),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.search),
+                          onPressed: _enterSearchMode,
+                        ),
+                      ],
+                      bottom: TabBar(
+                        controller: _tabController,
+                        tabs: const [
+                          Tab(text: 'FEATURED'),
+                          Tab(text: 'LATEST'),
+                          Tab(text: 'POPULAR'),
+                        ],
+                      ),
+                    ),
+                  ];
+                },
+                body: TabBarView(
+                  controller: _tabController,
+                  children: [
+                    _buildTabContent(context, NgTab.featured),
+                    _buildTabContent(context, NgTab.latest),
+                    _buildTabContent(context, NgTab.popular),
+                  ],
+                ),
+              ),
+      ),
+    );
+  }
+
+  Widget _buildSearchHistory(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    if (_searchHistory.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.search,
+              size: 64,
+              color: colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'Search for tracks',
+              style: theme.textTheme.bodyLarge?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return ListView.builder(
+      padding: EdgeInsets.zero,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      itemCount: _searchHistory.length + 1,
+      itemBuilder: (context, index) {
+        if (index == 0) {
+          return ListTile(
+            leading: const Icon(Icons.history),
+            title: const Text('Recent searches'),
+            trailing: TextButton(
+              onPressed: () {
+                setState(() {
+                  _searchHistory.clear();
+                });
+                _saveSearchHistory();
+              },
+              child: const Text('Clear'),
+            ),
+          );
+        }
+
+        final query = _searchHistory[index - 1];
+        return ListTile(
+          leading: const Icon(Icons.history),
+          title: Text(query),
+          trailing: IconButton(
+            icon: const Icon(Icons.close),
+            onPressed: () {
+              setState(() {
+                _searchHistory.removeAt(index - 1);
+              });
+              _saveSearchHistory();
+            },
+          ),
+          onTap: () {
+            _searchController.text = query;
+            _search();
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildTabContent(BuildContext context, NgTab tab) {
+    final vm = context.read<NgViewModel>();
+    final lvm = context.watch<LibraryViewModel>();
+    final state = context.select((NgViewModel vm) {
+      final page = vm.stateOf(tab);
+      final id = vm.tabQueueId(tab);
+      return (
+        tracks: page.tracks,
+        isLoading: page.isLoading,
+        isLoadingMore: page.isLoadingMore,
+        hasMore: page.hasMore,
+        queueId: id,
+        activeQueue: vm.isActiveQueueId(id)
+      );
+    });
+    final authors = context.watch<AuthorsViewModel>();
+    final tracks = state.tracks
+        .where((t) => !lvm.isBlacklisted(t.id) && !authors.isBlocked(t))
+        .toList();
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    if (state.isLoading && state.tracks.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (state.tracks.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.music_note_outlined,
+              size: 64,
+              color: colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'No tracks found',
+              style: theme.textTheme.bodyLarge?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: () => _verifyAccess(() => vm.reloadTab(tab)),
+              icon: const Icon(Icons.shield),
+              label: const Text('Solve Captcha'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: () async => vm.reloadTab(tab),
+      child: ListView.builder(
+        padding: EdgeInsets.zero,
+        itemCount: tracks.length + (state.hasMore ? 1 : 0),
+        itemBuilder: (context, i) {
+          // Loading indicator at the end
+          if (i == tracks.length) {
+            if (state.isLoadingMore) {
+              return const Padding(
+                padding: EdgeInsets.all(16),
+                child: Center(child: CircularProgressIndicator()),
+              );
+            } else if (state.hasMore) {
+              // Trigger load more
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                vm.loadMoreForTab(tab);
+              });
+              return const SizedBox.shrink();
+            }
+            return const SizedBox.shrink();
+          }
+
+          final track = tracks[i];
+          final isBlacklisted = lvm.isBlacklisted(track.id);
+          final isLiked = lvm.isStagedLike(track.id);
+
+          if (isBlacklisted) return const SizedBox.shrink();
+
+          return _buildTabTrackItem(context, track, tracks, isLiked,
+              state.queueId, state.activeQueue);
+        },
+      ),
+    );
+  }
+
+  Widget _buildSearchResults(BuildContext context) {
+    final vm = context.read<NgViewModel>();
+    final state = context.select((NgViewModel vm) => (
+          tracks: vm.searchResults,
+          isLoading: vm.isSearching,
+          isLoadingMore: vm.isLoadingMoreSearch,
+          hasMore: vm.searchHasMore,
+          queueId: vm.searchQueueId,
+          activeQueue: vm.isActiveQueueId(vm.searchQueueId)
+        ));
+    final lvm = context.watch<LibraryViewModel>();
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final authors = context.watch<AuthorsViewModel>();
+    final tracks = state.tracks
+        .where((t) => !lvm.isBlacklisted(t.id) && !authors.isBlocked(t))
+        .toList();
+
+    if (state.isLoading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (state.tracks.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.search_off,
+              size: 64,
+              color: colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'No results found',
+              style: theme.textTheme.bodyLarge?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: () => _verifyAccess(() => vm.search(_currentQuery)),
+              icon: const Icon(Icons.shield),
+              label: const Text('Solve Captcha'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: () async => _search(),
+      child: ListView.builder(
+        padding: EdgeInsets.zero,
+        itemCount: tracks.length + (state.hasMore ? 1 : 0),
+        itemBuilder: (context, i) {
+          if (i == tracks.length) {
+            if (state.isLoadingMore) {
+              return const Padding(
+                padding: EdgeInsets.all(16),
+                child: Center(child: CircularProgressIndicator()),
+              );
+            }
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              vm.loadMoreSearch();
+            });
+            return const SizedBox.shrink();
+          }
+
+          final track = tracks[i];
+          final isBlacklisted = lvm.isBlacklisted(track.id);
+          final isLiked = lvm.isStagedLike(track.id);
+
+          if (isBlacklisted) return const SizedBox.shrink();
+
+          return _buildTrackItem(context, track, tracks, isLiked, state.queueId,
+              state.activeQueue);
+        },
+      ),
+    );
+  }
+
+  Widget _buildTrackItem(
+    BuildContext context,
+    Track track,
+    List<Track> queue,
+    bool isLiked,
+    Object queueId,
+    bool activeQueue,
+  ) {
+    final vm = context.read<NgViewModel>();
+    return TrackListItem(
+      key: ValueKey(track.id),
+      track: track,
+      isLiked: isLiked,
+      highlightCurrentTrack: activeQueue,
+      onTap: () {
+        vm.playTrack(track, queue: queue, queueId: queueId);
+      },
+      onLongPress: () => showTrackContextMenu(context, track),
+    );
+  }
+
+  Widget _buildTabTrackItem(
+    BuildContext context,
+    Track track,
+    List<Track> queue,
+    bool isLiked,
+    Object queueId,
+    bool activeQueue,
+  ) {
+    final lvm = context.read<LibraryViewModel>();
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Dismissible(
+      key: Key(track.id),
+      direction: DismissDirection.horizontal,
+      confirmDismiss: (direction) async {
+        if (direction == DismissDirection.endToStart) {
+          // Swipe left = blacklist
+          await lvm.addToBlacklist(track);
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('Blacklisted: ${track.title}'),
+                action: SnackBarAction(
+                  label: 'Undo',
+                  onPressed: () => lvm.removeFromBlacklist(track.id),
+                ),
+              ),
+            );
+          }
+          return true;
+        } else {
+          // Swipe right = like/unlike toggle
+          final wasLiked = isLiked;
+          if (isLiked) {
+            await lvm.removeStagedLike(track.id);
+          } else {
+            await lvm.addStagedLike(track);
+          }
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content:
+                    Text(wasLiked ? 'Removed from Likes' : 'Added to Likes'),
+                action: SnackBarAction(
+                  label: 'Undo',
+                  onPressed: () {
+                    if (wasLiked) {
+                      lvm.addStagedLike(track);
+                    } else {
+                      lvm.removeStagedLike(track.id);
+                    }
+                  },
+                ),
+              ),
+            );
+          }
+          return false;
+        }
+      },
+      background: Container(
+        color: colorScheme.primaryContainer,
+        alignment: Alignment.centerLeft,
+        padding: const EdgeInsets.only(left: 24),
+        child: Icon(
+          Icons.favorite,
+          color: colorScheme.onPrimaryContainer,
+        ),
+      ),
+      secondaryBackground: Container(
+        color: colorScheme.errorContainer,
+        alignment: Alignment.centerRight,
+        padding: const EdgeInsets.only(right: 24),
+        child: Icon(
+          Icons.block,
+          color: colorScheme.onErrorContainer,
+        ),
+      ),
+      child:
+          _buildTrackItem(context, track, queue, isLiked, queueId, activeQueue),
+    );
+  }
+
+  void _showFilterDialog(BuildContext context) {
+    // Local state for dialog
+    String tempRange = _filterRange;
+    String tempSort = _filterSort;
+    Set<String> tempGenres = Set.from(_filterGenres);
+    String tempArtistType = _filterArtistType;
+    DateTime? tempAfter = _filterAfter;
+    DateTime? tempBefore = _filterBefore;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setModalState) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                        child: Text(
+                      'Filter & Sort',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    )),
+                    TextButton(
+                      onPressed: () {
+                        setModalState(() {
+                          tempRange = 'all';
+                          tempSort = 'date';
+                          tempGenres.clear();
+                          tempArtistType = 'approved';
+                          tempAfter = null;
+                          tempBefore = null;
+                        });
+                      },
+                      child: const Text('Reset'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+
+                // Range dropdown
+                DropdownButtonFormField<String>(
+                  value: tempRange,
+                  decoration: const InputDecoration(
+                    labelText: 'Range',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'today', child: Text('Today')),
+                    DropdownMenuItem(
+                        value: 'yesterday', child: Text('Yesterday')),
+                    DropdownMenuItem(value: 'week', child: Text('Week')),
+                    DropdownMenuItem(value: 'month', child: Text('Month')),
+                    DropdownMenuItem(value: 'year', child: Text('Year')),
+                    DropdownMenuItem(value: 'all', child: Text('All')),
+                    DropdownMenuItem(value: 'custom', child: Text('Custom')),
+                  ],
+                  onChanged: (value) {
+                    setModalState(() => tempRange = value!);
+                  },
+                ),
+                const SizedBox(height: 12),
+
+                // Sort By dropdown
+                DropdownButtonFormField<String>(
+                  value: tempSort,
+                  decoration: const InputDecoration(
+                    labelText: 'Sort By',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'date', child: Text('Date')),
+                    DropdownMenuItem(value: 'score', child: Text('Score')),
+                    DropdownMenuItem(value: 'views', child: Text('Views')),
+                  ],
+                  onChanged: (value) {
+                    setModalState(() => tempSort = value!);
+                  },
+                ),
+                const SizedBox(height: 12),
+
+                // Artist Type dropdown
+                DropdownButtonFormField<String>(
+                  isExpanded: true,
+                  value: tempArtistType,
+                  decoration: const InputDecoration(
+                    labelText: 'Showing',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'all', child: Text('All Artists')),
+                    DropdownMenuItem(
+                        value: 'approved', child: Text('Approved Artists')),
+                    DropdownMenuItem(
+                        value: 'undiscovered',
+                        child: Text('Undiscovered Artists')),
+                  ],
+                  onChanged: (value) {
+                    setModalState(() => tempArtistType = value!);
+                  },
+                ),
+                const SizedBox(height: 12),
+
+                // Genre selection button
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.music_note),
+                  label: Text(
+                    tempGenres.isEmpty
+                        ? 'All Genres'
+                        : '${tempGenres.length} genre(s) selected',
+                  ),
+                  onPressed: () async {
+                    final selected =
+                        await showGenreSelector(context, tempGenres);
+                    if (context.mounted) {
+                      setModalState(() => tempGenres = selected);
+                    }
+                  },
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(double.infinity, 48),
+                  ),
+                ),
+                const SizedBox(height: 12),
+
+                // Custom date range (only show if Range = Custom)
+                if (tempRange == 'custom') ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () async {
+                            final date = await showDatePicker(
+                              context: context,
+                              initialDate: tempAfter ?? DateTime.now(),
+                              firstDate: DateTime(2000),
+                              lastDate: DateTime.now(),
+                            );
+                            if (date != null) {
+                              setModalState(() => tempAfter = date);
+                            }
+                          },
+                          child: Text(
+                            tempAfter != null
+                                ? 'After: ${tempAfter!.toString().split(' ')[0]}'
+                                : 'After: (not set)',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () async {
+                            final date = await showDatePicker(
+                              context: context,
+                              initialDate: tempBefore ?? DateTime.now(),
+                              firstDate: DateTime(2000),
+                              lastDate: DateTime.now(),
+                            );
+                            if (date != null) {
+                              setModalState(() => tempBefore = date);
+                            }
+                          },
+                          child: Text(
+                            tempBefore != null
+                                ? 'Before: ${tempBefore!.toString().split(' ')[0]}'
+                                : 'Before: (not set)',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
+
+                // Apply button
+                FilledButton(
+                  onPressed: () {
+                    setState(() {
+                      _filterRange = tempRange;
+                      _filterSort = tempSort;
+                      _filterGenres = tempGenres;
+                      _filterArtistType = tempArtistType;
+                      _filterAfter = tempAfter;
+                      _filterBefore = tempBefore;
+                    });
+                    Navigator.pop(ctx);
+                    _applyFilters();
+                  },
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(double.infinity, 48),
+                  ),
+                  child: const Text('Apply Filters'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _applyFilters() {
+    final vm = context.read<NgViewModel>();
+
+    // Prepare date strings
+    String? afterStr;
+    String? beforeStr;
+
+    if (_filterRange == 'custom') {
+      if (_filterAfter != null) {
+        afterStr = _filterAfter!.toString().split(' ')[0]; // YYYY-MM-DD
+      }
+      if (_filterBefore != null) {
+        beforeStr = _filterBefore!.toString().split(' ')[0]; // YYYY-MM-DD
+      }
+    } else if (_filterRange != 'all') {
+      // Calculate date range based on interval
+      final now = DateTime.now();
+      switch (_filterRange) {
+        case 'today':
+          afterStr = now.toString().split(' ')[0];
+          break;
+        case 'yesterday':
+          final yesterday = now.subtract(const Duration(days: 1));
+          afterStr = yesterday.toString().split(' ')[0];
+          beforeStr = yesterday.toString().split(' ')[0];
+          break;
+        case 'week':
+          final weekAgo = now.subtract(const Duration(days: 7));
+          afterStr = weekAgo.toString().split(' ')[0];
+          break;
+        case 'month':
+          final monthAgo = DateTime(now.year, now.month - 1, now.day);
+          afterStr = monthAgo.toString().split(' ')[0];
+          break;
+        case 'year':
+          final yearAgo = DateTime(now.year - 1, now.month, now.day);
+          afterStr = yearAgo.toString().split(' ')[0];
+          break;
+      }
+    }
+
+    vm.applyDiscoverFilters(
+      genres: _filterGenres,
+      sort: _filterSort,
+      artistType: _filterArtistType != 'all' ? _filterArtistType : null,
+      after: afterStr,
+      before: beforeStr,
+      tab: _tabs[_tabController.index],
+    );
+  }
+
+  Future<void> _verifyAccess(VoidCallback retryRequest) async {
+    final result = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(builder: (_) => const CaptchaBypassScreen()),
+    );
+    if (result == true && mounted) retryRequest();
+  }
+}

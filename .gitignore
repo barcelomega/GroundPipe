@@ -12,6 +12,10 @@
 .swiftpm/
 migrate_working_dir/
 
+# Local project notes
+/AGENTS.md
+/changes.md
+
 # IntelliJ related
 *.iml
 *.ipr
@@ -45,14 +49,22 @@ migrate_working_dir/
 android/.gradle/
 android/local.properties
 
-# Local database, credentials and generated Flutter metadata
+# Local databases and app exports
 *.db
+*.db-journal
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+groundpipe_backup_*.json
+groundpipe_track_links_*.zip
+
+# Local environment
 .env
 .env.*
 !.env.example
-android/app/upload-keystore.jks
 
 # Symbolication related
 app.*.symbols
@@ -67,12 +79,23 @@ app.*.map.json
 
 # Gradle build artifacts
 android/build/
+android/app/build/
+/build_release*
+*.apk
+*.aab
+*.apks
+*.aar
 
 # Release signing (never commit)
-android/key.properties
-android/app/*.keystore
-android/app/*.jks
+key.properties
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
 
-# Native build artifacts (built by build_native scripts)
+# Native build artifacts
+*.so
 android/app/src/main/jniLibs/
 android/app/src/main/cpp/build-*/

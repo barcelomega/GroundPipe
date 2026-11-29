@@ -67,8 +67,12 @@ class NgAudioHandler {
         _duration = Duration(milliseconds: durMs);
         _durationCtrl.add(_duration);
       case 'state':
-        _processingState = _parseState(value as String);
-        _processingCtrl.add(_processingState);
+        final state = _parseState(value as String);
+        // Android also sends a snapshot when the UI reattaches.
+        if (state != _processingState) {
+          _processingState = state;
+          _processingCtrl.add(state);
+        }
       case 'command':
         if (value == 'next') onSkipToNext?.call();
         if (value == 'prev') onSkipToPrevious?.call();
@@ -85,6 +89,8 @@ class NgAudioHandler {
 
   Future<void> playUrl(
     String url, {
+    required String trackId,
+    required int gainDb,
     String title = '',
     String artist = '',
     Uri? artworkUri,
@@ -99,6 +105,8 @@ class NgAudioHandler {
     _durationCtrl.add(null);
     await _method.invokeMethod<void>('play', {
       'url': url,
+      'trackId': trackId,
+      'gainDb': gainDb,
       'title': title,
       'artist': artist,
       'artworkUri': artworkUri?.toString(),
@@ -106,6 +114,9 @@ class NgAudioHandler {
   }
 
   Future<void> play() => _method.invokeMethod<void>('resume');
+  Future<void> setTrackGain(String trackId, int gainDb) =>
+      _method.invokeMethod<void>(
+          'setTrackGain', {'trackId': trackId, 'gainDb': gainDb});
   Future<void> pause() => _method.invokeMethod<void>('pause');
   Future<void> stop() => _method.invokeMethod<void>('stop');
 
@@ -117,6 +128,16 @@ class NgAudioHandler {
       await _method.invokeMethod<void>('setLiked', {'liked': liked});
     } catch (_) {
       // The notification is optional; never break playback over it.
+    }
+  }
+
+  Future<void> setSkipControls(
+      {required bool previous, required bool next}) async {
+    try {
+      await _method.invokeMethod<void>(
+          'setSkipControls', {'previous': previous, 'next': next});
+    } on MissingPluginException {
+      // The in-app controls also work without an Android media session.
     }
   }
 

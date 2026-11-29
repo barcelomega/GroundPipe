@@ -17,6 +17,7 @@ class StretchAudioProcessorTest {
         var requestedPitch = 0f
         var channels = 2
         var failProcessing = false
+        var outputLevel = 0f
 
         override fun isInitialized() = initialized
         override fun release() {}
@@ -28,7 +29,7 @@ class StretchAudioProcessorTest {
             input: FloatArray, output: FloatArray, inputFrames: Int, outputFrames: Int
         ) {
             if (failProcessing) error("Simulated native processing failure")
-            output.fill(0f, 0, outputFrames * channels)
+            output.fill(outputLevel, 0, outputFrames * channels)
         }
     }
 
@@ -53,6 +54,37 @@ class StretchAudioProcessorTest {
             assertFalse("All input must be consumed", input.hasRemaining())
             return processor.output.remaining() / 4
         }
+
+        fun samples(vararg samples: Int): List<Int> {
+            val pcm = ByteBuffer.allocateDirect(samples.size * 2).order(ByteOrder.nativeOrder())
+            samples.forEach { pcm.putShort(it.toShort()) }
+            pcm.flip()
+            processor.queueInput(pcm)
+            val output = processor.output
+            return List(output.remaining() / 2) { output.short.toInt() }
+        }
+    }
+
+    @Test
+    fun gainAttenuatesBoostsAndResetsWithoutWrappingPeaks() {
+        val pipeline = Pipeline()
+        pipeline.processor.setTrackGain(-12)
+        assertEquals(listOf(2511, -2511), pipeline.samples(10000, -10000))
+        pipeline.processor.setTrackGain(12)
+        assertEquals(listOf(3981, -3981, 32767, -32768), pipeline.samples(1000, -1000, 30000, -30000))
+        pipeline.processor.setTrackGain(0)
+        assertEquals(listOf(-32768, 32767), pipeline.samples(-32768, 32767))
+    }
+
+    @Test
+    fun stretchAndFallbackKeepTrackGainAfterFlush() {
+        val pipeline = Pipeline()
+        pipeline.processor.setTrackGain(-6)
+        pipeline.parameters(speed = 0.5f, pitch = 2f)
+        pipeline.engine.outputLevel = 0.5f
+        assertEquals(List(4) { 8211 }, pipeline.samples(20000, -20000))
+        pipeline.engine.failProcessing = true
+        assertEquals(listOf(10023, -10023), pipeline.samples(20000, -20000))
     }
 
     @Test

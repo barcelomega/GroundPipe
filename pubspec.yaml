@@ -1,7 +1,7 @@
 name: ngmusic
 description: GroundPipe — Newgrounds Audio Portal client
 publish_to: 'none'
-version: 1.3.1+6
+version: 1.4.0+7
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -27,34 +27,20 @@ dependencies:
   webview_flutter: ^4.8.0
   archive: ^3.6.1
   file_picker: ^8.0.0
-  share_plus: ^10.0.0
+  flutter_svg: ^2.0.10+1
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
+  webview_flutter_platform_interface: ^2.13.0
+  sqflite_common_ffi: ^2.3.4
   flutter_launcher_icons: ^0.14.4
 
 flutter:
   uses-material-design: true
-
-  fonts:
-    - family: DSEG7
-      fonts:
-        - asset: assets/fonts/DSEG7Classic-Regular.ttf
-    - family: Pakenham
-      fonts:
-        - asset: assets/ng2015/fonts/pakenham.ttf
-
   assets:
-    - assets/fonts/
-    - assets/header_logo.png
-    - assets/ng2015/
-    - assets/ng2015/tex/
-    - assets/ng2015/h2/
-    - assets/ng2015/a15/
-    - assets/ng2015/vp/
-    - assets/ng2024/sprites/
+    - assets/valve.svg
 
 flutter_launcher_icons:
   image_path: "assets/icon.png"

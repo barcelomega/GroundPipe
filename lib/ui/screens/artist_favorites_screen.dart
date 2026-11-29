@@ -24,9 +24,9 @@ class _ArtistFavoritesScreenState extends State<ArtistFavoritesScreen> {
   bool _loading = true;
   String? _error;
   late final String _artistName;
+  String get _queueId => 'artist-favorites:$_artistName';
   final List<Track> _tracks = [];
-  int _page = 1;
-  bool _hasMore = true;
+  int? _nextPage = 1;
   bool _loadingMore = false;
   final _repo = NgRepository();
   final _scroll = ScrollController();
@@ -50,10 +50,11 @@ class _ArtistFavoritesScreenState extends State<ArtistFavoritesScreen> {
   }
 
   Future<void> _loadFavorites() async {
-    if (_loadingMore || !_hasMore) return;
+    final page = _nextPage;
+    if (_loadingMore || page == null) return;
 
     setState(() {
-      if (_page == 1) {
+      if (page == 1) {
         _loading = true;
       } else {
         _loadingMore = true;
@@ -63,28 +64,20 @@ class _ArtistFavoritesScreenState extends State<ArtistFavoritesScreen> {
 
     try {
       // Get favorite tracks for this page (with full metadata)
-      final (tracks, next) = await _repo.getFavoriteAudioIdsPage(_artistName, page: _page);
-      
-      if (tracks.isEmpty && _page == 1) {
-        if (!mounted) return;
-        setState(() {
-          _hasMore = false;
-          _loading = false;
-          _loadingMore = false;
-        });
-        return;
-      }
+      final (tracks, next) =
+          await _repo.getFavoriteAudioIdsPage(_artistName, page: page);
 
       if (!mounted) return;
+      final trackIds = _tracks.map((t) => t.id).toSet();
+      final fresh = tracks.where((t) => trackIds.add(t.id)).toList();
+      final nextPage = NgRepository.nextPageNumber(next);
       setState(() {
-        final trackIds = _tracks.map((t) => t.id).toSet();
-        final fresh = tracks.where((t) => trackIds.add(t.id)).toList();
         _tracks.addAll(fresh);
-        _page++;
-        _hasMore = next != null;
+        _nextPage = nextPage != null && nextPage > page ? nextPage : null;
         _loading = false;
         _loadingMore = false;
       });
+      context.read<NgViewModel>().extendQueue(_queueId, fresh);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -97,9 +90,13 @@ class _ArtistFavoritesScreenState extends State<ArtistFavoritesScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final vm = context.watch<NgViewModel>();
+    final vm = context.read<NgViewModel>();
+    final hasPlayer =
+        context.select<NgViewModel, bool>((vm) => vm.currentTrack != null);
     final lvm = context.watch<LibraryViewModel>();
     final visible = _tracks.where((t) => !lvm.isBlacklisted(t.id)).toList();
+    final activeQueue =
+        context.select<NgViewModel, bool>((vm) => vm.isActiveQueueId(_queueId));
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
@@ -149,9 +146,8 @@ class _ArtistFavoritesScreenState extends State<ArtistFavoritesScreen> {
                       FilledButton(
                         onPressed: () {
                           setState(() {
-                            _page = 1;
+                            _nextPage = 1;
                             _tracks.clear();
-                            _hasMore = true;
                           });
                           _loadFavorites();
                         },
@@ -160,7 +156,7 @@ class _ArtistFavoritesScreenState extends State<ArtistFavoritesScreen> {
                     ],
                   ),
                 )
-              : visible.isEmpty
+              : visible.isEmpty && _nextPage == null
                   ? Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -180,63 +176,56 @@ class _ArtistFavoritesScreenState extends State<ArtistFavoritesScreen> {
                         ],
                       ),
                     )
-                  : Stack(
-                      children: [
-                        ListView.builder(
-                          controller: _scroll,
-                          itemCount: visible.length +
-                              (_hasMore || _error != null ? 1 : 0),
-                          itemBuilder: (context, index) {
-                            if (index == visible.length) {
-                              if (_error != null) {
-                                return Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Center(
-                                    child: TextButton(
-                                      onPressed: _loadFavorites,
-                                      child: const Text('Could not load more. Retry'),
-                                    ),
-                                  ),
-                                );
-                              }
-                              if (!_loadingMore) {
-                                return Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Center(
-                                    child: TextButton(
-                                      onPressed: _loadFavorites,
-                                      child: const Text('Load more'),
-                                    ),
-                                  ),
-                                );
-                              }
-                              return const Padding(
-                                padding: EdgeInsets.all(16),
-                                child: Center(child: CircularProgressIndicator()),
-                              );
-                            }
-                            final track = visible[index];
-                            return TrackListItem(
-                              track: track,
-                              isLiked: lvm.isStagedLike(track.id),
-                              onTap: () {
-                                vm.setQueueContext(visible);
-                                vm.playTrack(track);
-                              },
-                              onLongPress: () =>
-                                  showTrackContextMenu(context, track),
+                  : ListView.builder(
+                      controller: _scroll,
+                      itemCount: visible.length +
+                          (_nextPage != null || _error != null ? 1 : 0),
+                      itemBuilder: (context, index) {
+                        if (index == visible.length) {
+                          if (_error != null) {
+                            return Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Center(
+                                child: TextButton(
+                                  onPressed: _loadFavorites,
+                                  child:
+                                      const Text('Could not load more. Retry'),
+                                ),
+                              ),
                             );
+                          }
+                          if (!_loadingMore) {
+                            return Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Center(
+                                child: TextButton(
+                                  onPressed: _loadFavorites,
+                                  child: const Text('Load more'),
+                                ),
+                              ),
+                            );
+                          }
+                          return const Padding(
+                            padding: EdgeInsets.all(16),
+                            child: Center(child: CircularProgressIndicator()),
+                          );
+                        }
+                        final track = visible[index];
+                        return TrackListItem(
+                          track: track,
+                          isLiked: lvm.isStagedLike(track.id),
+                          highlightCurrentTrack: activeQueue,
+                          onTap: () {
+                            vm.playTrack(track,
+                                queue: visible, queueId: _queueId);
                           },
-                        ),
-                        if (vm.currentTrack != null)
-                          const Positioned(
-                            left: 0,
-                            right: 0,
-                            bottom: 0,
-                            child: MiniPlayer(),
-                          ),
-                      ],
+                          onLongPress: () =>
+                              showTrackContextMenu(context, track),
+                        );
+                      },
                     ),
+      bottomNavigationBar:
+          hasPlayer ? const SafeArea(top: false, child: MiniPlayer()) : null,
     );
   }
 }

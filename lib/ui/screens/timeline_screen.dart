@@ -42,7 +42,9 @@ class TimelineProgress extends ChangeNotifier {
 }
 
 class TimelineScreen extends StatefulWidget {
-  const TimelineScreen({super.key});
+  const TimelineScreen({super.key, required this.isActive});
+
+  final bool isActive;
 
   @override
   State<TimelineScreen> createState() => _TimelineScreenState();
@@ -50,10 +52,12 @@ class TimelineScreen extends StatefulWidget {
 
 class _TimelineScreenState extends State<TimelineScreen> {
   static const _timelineBatchSize = 25;
+  static const _queueId = 'timeline';
 
   final _repo = NgRepository();
   late final AuthorsViewModel _authors;
   TimelineFeed? _feed;
+  TimelineFeed? _displayedFeed;
   List<Track> _tracks = [];
   int _revision = -1;
   int _generation = 0;
@@ -77,6 +81,15 @@ class _TimelineScreenState extends State<TimelineScreen> {
     });
   }
 
+  @override
+  void didUpdateWidget(TimelineScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive && !widget.isActive) {
+      _displayedFeed?.dismissNewTracks();
+      _feed?.dismissNewTracks();
+    }
+  }
+
   void _onAuthorsChanged() {
     if (!_authors.loaded || _revision == _authors.revision) return;
     final previousAuthors = _cachedAuthorsFingerprint;
@@ -87,7 +100,22 @@ class _TimelineScreenState extends State<TimelineScreen> {
     _revision = _authors.revision;
     if (changed) {
       _feed = null;
-      if (mounted) setState(() {});
+      if (mounted) {
+        final wasRefreshing = _refreshing;
+        setState(() {
+          _refreshing = false;
+          _loading = false;
+          _assembling = false;
+          _currentAuthor = null;
+        });
+        if (wasRefreshing) {
+          context.read<TimelineProgress>().update(
+                isLoading: false,
+                completedAuthors: _completedAuthors,
+                totalAuthors: _totalAuthors,
+              );
+        }
+      }
       unawaited(_removeUnsubscribedAuthors(previousAuthors, fingerprint));
     }
     _restoreTimeline();
@@ -117,12 +145,12 @@ class _TimelineScreenState extends State<TimelineScreen> {
 
   Future<void> _restoreTimeline() async {
     if (!_authors.loaded || _feed != null) return;
+    final generation = ++_generation;
     final cached = await _db.getTimelineCache();
-    if (!mounted || cached == null) return;
+    if (!mounted || generation != _generation || cached == null) return;
     try {
       final json = jsonDecode(cached.$2) as Map<String, dynamic>;
       final subscriptionsChanged = cached.$1 != _authorsFingerprint;
-      final generation = ++_generation;
       final authors = _authors.subscriptions.where((a) => !a.blocked).toList();
       final feed = TimelineFeed.fromJson(
         authors: authors,
@@ -131,13 +159,15 @@ class _TimelineScreenState extends State<TimelineScreen> {
       );
       setState(() {
         _feed = feed;
-        _tracks = feed.emittedTracks;
+        _displayedFeed = feed;
+        _tracks = feed.emittedTracks.toList();
         _totalAuthors = feed.totalAuthors;
         _completedAuthors = feed.completedAuthors;
         _refreshing = false;
         _loading = false;
         _error = null;
       });
+      context.read<NgViewModel>().extendQueue(_queueId, _tracks);
       context.read<TimelineProgress>().update(
             isLoading: false,
             completedAuthors: feed.completedAuthors,
@@ -158,6 +188,7 @@ class _TimelineScreenState extends State<TimelineScreen> {
 
   bool _onTimelineScroll(ScrollNotification notification) {
     if (!_refreshing &&
+        _error == null &&
         notification is ScrollUpdateNotification &&
         notification.metrics.extentAfter < 400) {
       _loadMore();
@@ -166,13 +197,14 @@ class _TimelineScreenState extends State<TimelineScreen> {
   }
 
   Future<void> _refresh() async {
-    if (!_authors.loaded) return;
+    if (!_authors.loaded || _refreshing) return;
     final generation = ++_generation;
+    final previousFeed = _displayedFeed ?? _feed;
     final authors = _authors.subscriptions.where((a) => !a.blocked).toList();
-    await _db.clearTimelineCache();
     if (authors.isEmpty) {
       setState(() {
         _tracks = [];
+        _displayedFeed = null;
         _feed = TimelineFeed(
           authors: const [],
           loadPage: _repo.getArtistTracksPage,
@@ -190,6 +222,8 @@ class _TimelineScreenState extends State<TimelineScreen> {
             completedAuthors: 0,
             totalAuthors: 0,
           );
+      await _db.clearTimelineCache();
+      CacheManager.instance.schedulePermanentArtworkSync();
       return;
     }
     setState(() {
@@ -203,6 +237,7 @@ class _TimelineScreenState extends State<TimelineScreen> {
       _feed = TimelineFeed(
         authors: authors,
         loadPage: _repo.getArtistTracksPage,
+        previous: previousFeed,
         onProgress: (completed, total) {
           if (!mounted || generation != _generation) return;
           setState(() {
@@ -266,17 +301,16 @@ class _TimelineScreenState extends State<TimelineScreen> {
       await _db.saveTimelineCache(
           _authorsFingerprint, jsonEncode(feed.toJson()));
       CacheManager.instance.schedulePermanentArtworkSync();
+      if (!mounted || generation != _generation) return;
       setState(() {
-        if (_refreshing) {
-          _tracks = tracks;
-        } else {
-          _tracks.addAll(tracks);
-        }
+        _displayedFeed = feed;
+        _tracks = feed.emittedTracks.toList();
         _refreshing = false;
         _loading = false;
         _assembling = false;
         _currentAuthor = null;
       });
+      context.read<NgViewModel>().extendQueue(_queueId, tracks);
       context.read<TimelineProgress>().update(
             isLoading: false,
             completedAuthors: _completedAuthors,
@@ -287,6 +321,7 @@ class _TimelineScreenState extends State<TimelineScreen> {
       await _db.saveTimelineCache(
           _authorsFingerprint, jsonEncode(feed.toJson()));
       CacheManager.instance.schedulePermanentArtworkSync();
+      if (!mounted || generation != _generation) return;
       setState(() {
         _error = e is NgRateLimitException
             ? 'Newgrounds is rate-limiting requests. Timeline progress is saved; try again later.'
@@ -294,7 +329,6 @@ class _TimelineScreenState extends State<TimelineScreen> {
         _refreshing = false;
         _loading = false;
         _assembling = false;
-        _tracks = feed.emittedTracks;
         _currentAuthor = null;
       });
       context.read<TimelineProgress>().update(
@@ -318,6 +352,9 @@ class _TimelineScreenState extends State<TimelineScreen> {
     final visible = _tracks
         .where((t) => !authors.isBlocked(t) && !library.isBlacklisted(t.id))
         .toList();
+    final activeQueue = context.select<NgViewModel, bool>(
+      (vm) => vm.isActiveQueueId(_queueId),
+    );
     final subscriptions =
         authors.subscriptions.where((a) => !a.blocked).toList();
     return Scaffold(
@@ -458,105 +495,24 @@ class _TimelineScreenState extends State<TimelineScreen> {
                                                 : 'You are all caught up')));
                                   }
                                   final track = visible[index];
-                                  return Dismissible(
-                                    key: ValueKey('timeline_${track.id}'),
-                                    direction: DismissDirection.horizontal,
-                                    confirmDismiss: (direction) async {
-                                      if (direction ==
-                                          DismissDirection.startToEnd) {
-                                        final wasLiked =
-                                            library.isStagedLike(track.id);
-                                        final removedBySwipe = wasLiked;
-                                        if (wasLiked) {
-                                          await library
-                                              .removeStagedLike(track.id);
-                                        } else {
-                                          await library.addStagedLike(track);
-                                        }
-                                        if (context.mounted) {
-                                          ScaffoldMessenger.of(context)
-                                              .showSnackBar(
-                                            SnackBar(
-                                              content: Text(wasLiked
-                                                  ? 'Removed from Likes'
-                                                  : 'Added to Likes'),
-                                              action: SnackBarAction(
-                                                label: 'Undo',
-                                                onPressed: () {
-                                                  if (removedBySwipe) {
-                                                    library
-                                                        .addStagedLike(track);
-                                                  } else {
-                                                    library.removeStagedLike(
-                                                        track.id);
-                                                  }
-                                                },
-                                              ),
-                                            ),
-                                          );
-                                        }
-                                      } else {
-                                        await library.addToBlacklist(track);
-                                        if (context.mounted) {
-                                          ScaffoldMessenger.of(context)
-                                              .showSnackBar(
-                                            SnackBar(
-                                              content: Text(
-                                                  'Blocked: ${track.title}'),
-                                              action: SnackBarAction(
-                                                label: 'Undo',
-                                                onPressed: () =>
-                                                    library.removeFromBlacklist(
-                                                        track.id),
-                                              ),
-                                            ),
-                                          );
-                                        }
-                                      }
-                                      return false;
-                                    },
-                                    background: Container(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .primaryContainer,
-                                      alignment: Alignment.centerLeft,
-                                      padding: const EdgeInsets.only(left: 24),
-                                      child: Icon(
-                                        library.isStagedLike(track.id)
-                                            ? Icons.favorite
-                                            : Icons.favorite_border,
-                                        color: Theme.of(context)
-                                            .colorScheme
-                                            .onPrimaryContainer,
-                                      ),
-                                    ),
-                                    secondaryBackground: Container(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .errorContainer,
-                                      alignment: Alignment.centerRight,
-                                      padding: const EdgeInsets.only(right: 24),
-                                      child: Icon(
-                                        Icons.block,
-                                        color: Theme.of(context)
-                                            .colorScheme
-                                            .onErrorContainer,
-                                      ),
-                                    ),
-                                    child: TrackListItem(
-                                      track: track,
-                                      isLiked: library.isStagedLike(track.id),
-                                      persistentArtwork: index <
-                                          LocalDb.timelineArtworkCacheLimit,
-                                      onTap: () {
-                                        final player =
-                                            context.read<NgViewModel>();
-                                        player.setQueueContext(visible);
-                                        player.playTrack(track);
-                                      },
-                                      onLongPress: () =>
-                                          showTrackContextMenu(context, track),
-                                    ),
+                                   return TrackListItem(
+                                     key: ValueKey('timeline_${track.id}'),
+                                     track: track,
+                                     isLiked: library.isStagedLike(track.id),
+                                     isNew:
+                                         _displayedFeed?.isNewTrack(track.id) ??
+                                             false,
+                                     highlightCurrentTrack: activeQueue,
+                                     persistentArtwork: index <
+                                         LocalDb.timelineArtworkCacheLimit,
+                                     onTap: () {
+                                       final player =
+                                           context.read<NgViewModel>();
+                                       player.playTrack(track,
+                                           queue: visible, queueId: _queueId);
+                                     },
+                                     onLongPress: () =>
+                                         showTrackContextMenu(context, track),
                                   );
                                 },
                               ),

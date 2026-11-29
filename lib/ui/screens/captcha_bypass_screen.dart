@@ -1,11 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
-import '../theme/ng_theme.dart';
-import '../widgets/ng_retro.dart';
+import '../../data/repository/ng_repository.dart';
 
-/// Screen to bypass Cloudflare/Newgrounds captcha by loading any NG page in WebView.
-/// This initializes cookies needed to access the API.
+/// Keeps the site's verification page interactive while the user completes it.
 class CaptchaBypassScreen extends StatefulWidget {
   const CaptchaBypassScreen({super.key});
 
@@ -13,235 +13,185 @@ class CaptchaBypassScreen extends StatefulWidget {
   State<CaptchaBypassScreen> createState() => _CaptchaBypassScreenState();
 }
 
+enum _Phase { loading, waiting, checkingAccess, accessUnavailable, pageError }
+
 class _CaptchaBypassScreenState extends State<CaptchaBypassScreen> {
-  late final WebViewController _ctrl;
-  bool _loading = true;
-  bool _success = false;
-  String? _error;
-  int _navigationGeneration = 0;
+  static final _catalog =
+      Uri.parse('https://www.newgrounds.com/audio/featured');
+  static const _rateLimitMessage =
+      'Newgrounds is limiting requests. Wait a while before trying again.';
+
+  // Read only the top-level document. A redirect, an empty document or an
+  // unfamiliar challenge is not proof that the Audio Portal is accessible.
+  static const _pageStatus = r'''
+    (() => {
+      if (location.origin !== 'https://www.newgrounds.com') return 0;
+      if (/^\/audio\/featured\/?$/.test(location.pathname) &&
+          document.querySelector('li[data-hub-id], .audio-wrapper a[href*="/audio/listen/"]')) return 1;
+      const text = document.body?.innerText || '';
+      if (/too many requests|wait a bit before trying again/i.test(text)) return 2;
+      if (/^\s*(verification (complete|successful)|access (verified|granted))[.!]?\s*$/im.test(text)) return 1;
+      return 0;
+    })()
+  ''';
+
+  final _ctrl = WebViewController();
+  Timer? _nextCheck;
+  int _navigation = 0;
+  _Phase _phase = _Phase.loading;
+  String? _message;
 
   @override
   void initState() {
     super.initState();
-    _ctrl = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setNavigationDelegate(NavigationDelegate(
-        onPageStarted: (_) {
-          if (!_success) setState(() => _loading = true);
-        },
-        onPageFinished: (url) async {
-          if (!mounted) return;
-          setState(() => _loading = false);
-          debugPrint('[captcha-bypass] finished: $url');
-
-          if (!url.contains('newgrounds.com') || _success) return;
-          final generation = ++_navigationGeneration;
-          final pageText = await _ctrl.runJavaScriptReturningResult(
-            'document.body ? document.body.innerText : ""',
-          );
-          if (!mounted || generation != _navigationGeneration) return;
-          final text = pageText.toString().toLowerCase();
-          if (text.contains("you're making too many requests") ||
-              text.contains('too many requests') ||
-              text.contains('wait a bit before trying again')) {
-            setState(() {
-              _error = 'Newgrounds is temporarily rate-limiting requests. '
-                  'The verification page loaded, but access is not available yet. '
-                  'Wait a while, then try again.';
-            });
-            return;
-          }
-          if (text.contains('access denied') ||
-              text.contains('captcha') &&
-                  !text.contains('verification complete') ||
-              text.contains('verify you are human') ||
-              text.contains('checking your browser')) {
-            setState(() {
-              _error =
-                  'Newgrounds verification is still required. Complete the '
-                  'challenge in the page, then reload to check access again.';
-            });
-            return;
-          }
-          _onSuccess();
-        },
-        onWebResourceError: (error) {
-          debugPrint('[captcha-bypass] error: ${error.description}');
-          if (!_success) {
-            setState(() {
-              _error = 'Failed to load page: ${error.description}';
-              _loading = false;
-            });
-          }
-        },
-      ))
-      ..loadRequest(Uri.parse('https://www.newgrounds.com/audio'));
+    _openPage();
   }
 
-  void _onSuccess() {
-    if (_success) return;
-    setState(() => _success = true);
-
-    // Auto-dismiss after a short delay
-    Future.delayed(const Duration(milliseconds: 800), () {
-      if (mounted) Navigator.pop(context, true);
-    });
+  Future<void> _openPage() async {
+    await _ctrl.setJavaScriptMode(JavaScriptMode.unrestricted);
+    await _ctrl.setNavigationDelegate(NavigationDelegate(
+      onPageStarted: (_) {
+        if (mounted) _beginNavigation();
+      },
+      onPageFinished: (_) {
+        if (!mounted || _phase != _Phase.loading) return;
+        setState(() => _phase = _Phase.waiting);
+        _inspectPage(_navigation);
+      },
+      onWebResourceError: (error) {
+        if (!mounted || error.isForMainFrame != true) return;
+        _showPageError('Failed to load Newgrounds: ${error.description}');
+      },
+      onHttpError: (error) {
+        if (mounted &&
+            error.request?.uri == _catalog &&
+            error.response?.statusCode == 429) {
+          setState(() => _message = _rateLimitMessage);
+        }
+      },
+    ));
+    if (mounted) await _loadCatalog();
   }
 
-  void _retry() {
-    _navigationGeneration++;
+  void _beginNavigation() {
+    _nextCheck?.cancel();
+    _navigation++;
     setState(() {
-      _error = null;
-      _loading = true;
-      _success = false;
+      _phase = _Phase.loading;
+      _message = null;
     });
-    _ctrl.loadRequest(Uri.parse('https://www.newgrounds.com/audio'));
+  }
+
+  Future<void> _loadCatalog() async {
+    _beginNavigation();
+    try {
+      await _ctrl.loadRequest(_catalog);
+    } catch (_) {
+      if (mounted) _showPageError('Could not open Newgrounds.');
+    }
+  }
+
+  void _showPageError(String message) {
+    _nextCheck?.cancel();
+    _navigation++;
+    setState(() {
+      _phase = _Phase.pageError;
+      _message = message;
+    });
+  }
+
+  Future<void> _inspectPage(int navigation) async {
+    Object? status;
+    try {
+      status = await _ctrl.runJavaScriptReturningResult(_pageStatus);
+    } catch (_) {
+      // A navigation can replace the document during evaluation.
+    }
+    if (!mounted || navigation != _navigation) return;
+    if (status == 1) {
+      await _checkAppAccess();
+      return;
+    }
+    if (status == 2 && _message != _rateLimitMessage) {
+      setState(() => _message = _rateLimitMessage);
+    }
+    // The challenge can update the DOM without a second onPageFinished.
+    // Re-read the existing document; do not reload it or send HTTP requests.
+    _nextCheck =
+        Timer(const Duration(seconds: 1), () => _inspectPage(navigation));
+  }
+
+  Future<void> _checkAppAccess() async {
+    final navigation = _navigation;
+    setState(() {
+      _phase = _Phase.checkingAccess;
+      _message = null;
+    });
+    String message;
+    try {
+      // The WebView and the app have different HTTP sessions. Only report
+      // success once the ordinary app client can actually read the catalog.
+      final tracks = await NgRepository()
+          .getFeaturedTracks()
+          .timeout(const Duration(seconds: 25));
+      if (!mounted || navigation != _navigation) return;
+      if (tracks.isNotEmpty) {
+        if (ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.pop(context, true);
+        }
+        return;
+      }
+      message = 'The page opened, but GroundPipe cannot read the catalog yet.';
+    } on NgRateLimitException {
+      message = _rateLimitMessage;
+    } catch (_) {
+      message =
+          'GroundPipe could not reach the catalog. Try checking access again.';
+    }
+    if (!mounted || navigation != _navigation) return;
+    setState(() {
+      _phase = _Phase.accessUnavailable;
+      _message = message;
+    });
+  }
+
+  @override
+  void dispose() {
+    _nextCheck?.cancel();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: ngBlack,
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            _TopBar(
-              onBack: () => Navigator.maybePop(context),
-              onReload: _retry,
-            ),
-            Expanded(
-              child: NgPageColumn(
-                padding: const EdgeInsets.fromLTRB(6, 8, 6, 8),
-                child: NgPod.fill(
-                  icon: 'flag',
-                  title:
-                      _success ? 'Verification Complete!' : 'Verifying Access',
-                  skin: NgSkin.gold,
-                  action: _success
-                      ? NgPlateLink(
-                          label: 'Continue »',
-                          onTap: () => Navigator.pop(context, true),
-                        )
-                      : null,
-                  child: _error != null ? _errorBody() : _webBody(),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _webBody() {
-    return Stack(
-      children: [
-        Positioned.fill(child: WebViewWidget(controller: _ctrl)),
-        if (_loading && !_success)
-          Positioned(
-            left: 0,
-            right: 0,
-            top: 0,
-            child: ColoredBox(
-              color: ngBlack,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const NgLoading(width: 140),
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: Text(
-                      'Loading Newgrounds…',
-                      style: ngLabel,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        if (_success)
-          Positioned.fill(
-            child: ColoredBox(
-              color: ngBlack.withOpacity(0.9),
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.check_circle, color: ngGreen, size: 64),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Access verified!',
-                      style: TextStyle(
-                        fontFamily: ngHeaderFont,
-                        fontSize: 18,
-                        color: ngWhite,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'You can now browse music',
-                      style: ngLabel,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _errorBody() {
-    return SingleChildScrollView(
-      child: NgNotice(
-        text: _error!,
-        icon: 'flag',
-        action: NgButton(
-          label: 'Try Again',
-          icon: 'refresh',
-          width: 122,
-          onPressed: _retry,
-        ),
-      ),
-    );
-  }
-}
-
-class _TopBar extends StatelessWidget {
-  final VoidCallback onBack;
-  final VoidCallback onReload;
-  const _TopBar({required this.onBack, required this.onReload});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      height: 56,
-      decoration: BoxDecoration(
-        color: ngBlack,
-        border: Border(bottom: BorderSide(color: ngHairline)),
-      ),
-      child: Row(
-        children: [
-          NgIconButton(
-            icon: 'arrow-left',
-            padding: 10,
-            tooltip: 'Back',
-            onTap: onBack,
-          ),
-          Expanded(
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Image.asset(NgTex.logo, height: 40, fit: BoxFit.contain),
-            ),
-          ),
-          NgIconButton(
-            icon: 'refresh',
-            padding: 10,
-            tooltip: 'Reload',
-            onTap: onReload,
+      appBar: AppBar(
+        title: const Text('Verify access'),
+        actions: [
+          IconButton(
+            tooltip: 'Reload page',
+            onPressed: _phase == _Phase.checkingAccess ? null : _loadCatalog,
+            icon: const Icon(Icons.refresh),
           ),
         ],
+      ),
+      body: SafeArea(
+        child: Column(children: [
+          if (_phase == _Phase.loading || _phase == _Phase.checkingAccess)
+            const LinearProgressIndicator(),
+          Expanded(child: WebViewWidget(controller: _ctrl)),
+          if (_message != null)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(children: [
+                Text(_message!, textAlign: TextAlign.center),
+                if (_phase == _Phase.accessUnavailable)
+                  TextButton(
+                    onPressed: _checkAppAccess,
+                    child: const Text('Check access again'),
+                  ),
+              ]),
+            ),
+        ]),
       ),
     );
   }

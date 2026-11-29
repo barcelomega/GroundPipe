@@ -3,14 +3,19 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:archive/archive_io.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show MethodChannel, MissingPluginException, PlatformException;
 import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../data/model/author.dart';
+import '../../data/model/track.dart';
 import '../../data/repository/local_db.dart';
+import '../../services/library_backup.dart';
 import '../../viewmodel/authors_viewmodel.dart';
 import '../../viewmodel/library_viewmodel.dart';
+import '../../viewmodel/ng_viewmodel.dart';
+import '../theme/app_theme.dart';
+import '../widgets/app_heading.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -20,13 +25,74 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  final _appVersion = _readAppVersion();
   bool _isExporting = false;
   bool _isImporting = false;
+
+  static Future<String?> _readAppVersion() async {
+    const channel = MethodChannel('ngmusic/app-info');
+    try {
+      return await channel.invokeMethod<String>('getVersion');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (error) {
+      debugPrint('Could not read app version: $error');
+      return null;
+    }
+  }
+
+  Future<void> _choosePalette(AppThemeController appearance) async {
+    final selected = await showDialog<AppPalette>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Color theme'),
+        scrollable: true,
+        content: SizedBox(
+          width: 208,
+          child: Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 12,
+            runSpacing: 12,
+            children: [
+              for (final palette in AppPalette.values)
+                _PaletteOption(
+                  palette: palette,
+                  amoled: appearance.amoled,
+                  selected: palette == appearance.palette,
+                  onTap: () => Navigator.pop(dialogContext, palette),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || selected == null || selected == appearance.palette) return;
+    try {
+      await appearance.setPalette(selected);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save color theme')),
+      );
+    }
+  }
+
+  Future<void> _setAmoled(AppThemeController appearance, bool enabled) async {
+    try {
+      await appearance.setAmoled(enabled);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save AMOLED mode')),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final appearance = context.watch<AppThemeController>();
 
     return Scaffold(
       appBar: AppBar(
@@ -45,24 +111,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(Icons.music_note, size: 48, color: colorScheme.primary),
-                const SizedBox(height: 16),
-                Text(
-                  'GroundPipe',
-                  style: theme.textTheme.headlineMedium?.copyWith(
-                    color: colorScheme.onPrimaryContainer,
-                  ),
-                ),
+                const AppHeading(),
                 const SizedBox(height: 8),
-                Text(
-                  'Version 1.3.1+6',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: colorScheme.onPrimaryContainer.withOpacity(0.7),
-                  ),
+                FutureBuilder<String?>(
+                  future: _appVersion,
+                  builder: (_, snapshot) {
+                    final version = snapshot.data;
+                    final label = version == null
+                        ? 'Version unavailable'
+                        : 'Version $version';
+                    return Text(
+                      snapshot.connectionState == ConnectionState.done
+                          ? label
+                          : 'Version',
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: colorScheme.onPrimaryContainer.withOpacity(0.7),
+                      ),
+                    );
+                  },
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  'Material Design music player for Newgrounds Audio Portal',
+                  'NewPipe-inspired Newgrounds Audio Portal client for Android',
                   style: theme.textTheme.bodyMedium?.copyWith(
                     color: colorScheme.onPrimaryContainer.withOpacity(0.9),
                   ),
@@ -76,6 +146,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ],
             ),
+          ),
+
+          ListTile(
+            leading: const Icon(Icons.palette_outlined),
+            title: const Text('Color theme'),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Semantics(
+                  label: appearance.palette.label,
+                  child: _PaletteSwatch(colors: colorScheme, size: 28),
+                ),
+                const SizedBox(width: 8),
+                const Icon(Icons.chevron_right),
+              ],
+            ),
+            onTap: _isImporting ? null : () => _choosePalette(appearance),
+          ),
+          SwitchListTile(
+            secondary: const Icon(Icons.dark_mode_outlined),
+            title: const Text('AMOLED mode'),
+            subtitle: const Text('Use a pure black background'),
+            value: appearance.amoled,
+            onChanged: _isImporting
+                ? null
+                : (enabled) => _setAmoled(appearance, enabled),
           ),
 
           // Backup & Export section
@@ -94,8 +190,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             leading: const Icon(Icons.backup),
             title: const Text('Export Full Backup'),
             subtitle: const Text(
-              'Playlists, likes, subscriptions, blocked artists, '
-              'blacklist, and settings',
+              'Library, subscriptions, blocks, track gains, theme, '
+              'and settings (no offline files)',
             ),
             trailing: _isExporting
                 ? const SizedBox(
@@ -104,7 +200,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : null,
-            onTap: _isExporting ? null : _exportFullBackup,
+            onTap: _isExporting || _isImporting ? null : _exportFullBackup,
           ),
 
           ListTile(
@@ -118,7 +214,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : null,
-            onTap: _isImporting ? null : _importFullBackup,
+            onTap: _isImporting || _isExporting ? null : _importFullBackup,
           ),
 
           ListTile(
@@ -134,7 +230,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : null,
-            onTap: _isExporting ? null : _exportTrackLinks,
+            onTap: _isExporting || _isImporting ? null : _exportTrackLinks,
           ),
         ],
       ),
@@ -145,23 +241,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _isExporting = true);
 
     try {
-      final db = LocalDb.instance;
-
-      // Collect all data
-      final data = <String, dynamic>{
-        'version': '1.3.1+6',
-        'exportDate': DateTime.now().toIso8601String(),
-        'playlists': await _getAllPlaylists(db),
-        'likes': await _getLikes(db),
-        'history': await _getHistory(db),
-        'subscriptions': await _getSubscriptions(db),
-        'blocked_authors': await _getBlockedAuthors(db),
-        'blacklist': await _getBlacklist(db),
-        'settings': await _getSettings(),
-      };
-
-      final json = jsonEncode(data);
-      final bytes = utf8.encode(json);
+      final json = await LibraryBackup.export(appVersion: await _appVersion);
+      if (!mounted) return;
 
       final timestamp = DateTime.now()
           .toIso8601String()
@@ -173,7 +254,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         fileName: fileName,
         type: FileType.custom,
         allowedExtensions: ['json'],
-        bytes: Uint8List.fromList(bytes),
+        bytes: Uint8List.fromList(utf8.encode(json)),
       );
 
       // The user cancelled the system save dialog.
@@ -203,25 +284,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
         allowedExtensions: ['json'],
       );
 
-      if (result == null || result.files.single.path == null) {
-        setState(() => _isImporting = false);
-        return;
-      }
+      final filePath = result?.files.single.path;
+      if (filePath == null) return;
+      final backup = LibraryBackup.parse(await File(filePath).readAsString());
 
-      final file = File(result.files.single.path!);
-      final bytes = await file.readAsBytes();
-      final json = utf8.decode(bytes);
-      final data = jsonDecode(json) as Map<String, dynamic>;
-
-      // Confirm import
       if (!mounted) return;
+      final date = backup.exportDate;
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('Import Backup?'),
           content: Text(
-            'This will replace all current data with backup from:\n'
-            '${data['exportDate']}\n\n'
+            '${date == null ? '' : 'Backup from $date\n\n'}'
+            'This will replace the library data and settings included '
+            'in the backup. Offline tracks will be kept.\n\n'
             'This action cannot be undone.',
           ),
           actions: [
@@ -237,23 +313,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       );
 
-      if (confirmed != true) {
-        setState(() => _isImporting = false);
-        return;
-      }
+      if (!mounted || confirmed != true) return;
 
-      // Restore data
-      final db = LocalDb.instance;
-      await _restoreBackup(db, data);
+      final appearance = context.read<AppThemeController>();
+      final player = context.read<NgViewModel>();
+      final library = context.read<LibraryViewModel>();
+      final authors = context.read<AuthorsViewModel>();
+      await backup.restore();
+      appearance.reloadSettings();
+      await Future.wait([
+        player.reloadPlayerSettings(),
+        player.reloadTrackGain(),
+        library.refresh(),
+        authors.load(),
+      ]);
 
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Backup imported successfully')),
       );
-
-      // Reload library and subscriptions
-      context.read<LibraryViewModel>().refresh();
-      context.read<AuthorsViewModel>().load();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -274,20 +352,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final archive = Archive();
 
       // Export likes
-      final likes = await _getLikes(db);
-      final likesContent = _formatTrackLinks(likes);
+      final likes = await db.getStagedLikes();
+      final likesContent =
+          _formatTrackLinks(likes.map((like) => like.toTrack()));
       archive.addFile(
         ArchiveFile('likes.txt', likesContent.length, likesContent),
       );
 
       // Export playlists
-      final playlists = await _getAllPlaylists(db);
+      final playlists = await db.getPlaylists();
       for (final playlist in playlists) {
-        final tracks = playlist['tracks'] as List;
+        final tracks = await db.getPlaylistTracks(playlist.id!);
         if (tracks.isEmpty) continue;
 
-        final content = _formatTrackLinks(tracks.cast<Map<String, dynamic>>());
-        final safeName = _sanitizeFilename(playlist['name'] as String);
+        final content =
+            _formatTrackLinks(tracks.map((track) => track.toTrack()));
+        final safeName = _sanitizeFilename(playlist.name);
         archive.addFile(
           ArchiveFile('$safeName.txt', content.length, content),
         );
@@ -327,15 +407,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  List<int> _formatTrackLinks(List<Map<String, dynamic>> tracks) {
+  List<int> _formatTrackLinks(Iterable<Track> tracks) {
     final buffer = StringBuffer();
     for (final track in tracks) {
-      final trackId = track['track_id'] as String?;
-      if (trackId == null || trackId.isEmpty) continue;
-      final artist = track['artist'] ?? 'Unknown Artist';
-      final title = track['title'] ?? 'Unknown Title';
+      if (track.id.isEmpty) continue;
       buffer.writeln(
-        'https://www.newgrounds.com/audio/listen/$trackId ($artist - $title)',
+        'https://www.newgrounds.com/audio/listen/${track.id} '
+        '(${track.artist} - ${track.title})',
       );
     }
     return utf8.encode(buffer.toString());
@@ -344,224 +422,91 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String _sanitizeFilename(String name) {
     return name.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
   }
+}
 
-  Future<List<Map<String, dynamic>>> _getAllPlaylists(LocalDb db) async {
-    final playlists = await db.getPlaylists();
-    final result = <Map<String, dynamic>>[];
-    
-    for (final playlist in playlists) {
-      final tracks = await db.getPlaylistTracks(playlist.id!);
-      result.add({
-        'id': playlist.id,
-        'name': playlist.name,
-        'description': playlist.description,
-        'ng_id': playlist.ngId,
-        'created_at': playlist.createdAt,
-        'tracks': tracks.map((t) => {
-          'track_id': t.trackId,
-          'title': t.title,
-          'artist': t.artist,
-          'author_url': t.authorUrl,
-          'icon_url': t.iconUrl,
-          'duration': t.duration,
-          'genre': t.genre,
-          'mp3_url': t.mp3Url,
-          'position': t.position,
-          'added_at': t.addedAt,
-        }).toList(),
-      });
-    }
-    
-    return result;
+class _PaletteOption extends StatelessWidget {
+  const _PaletteOption({
+    required this.palette,
+    required this.amoled,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AppPalette palette;
+  final bool amoled;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final dialogColors = Theme.of(context).colorScheme;
+    final colors =
+        palette.colorSchemeFor(dialogColors.brightness, amoled: amoled);
+
+    return Semantics(
+      label: palette.label,
+      button: true,
+      selected: selected,
+      child: Material(
+        color: Colors.transparent,
+        shape: CircleBorder(
+          side: selected
+              ? BorderSide(color: dialogColors.onSurface, width: 2)
+              : BorderSide.none,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(5),
+            child: _PaletteSwatch(
+              colors: colors,
+              size: 48,
+              child: selected
+                  ? Center(
+                      child: CircleAvatar(
+                        radius: 11,
+                        backgroundColor: colors.surface,
+                        foregroundColor: colors.onSurface,
+                        child: const Icon(Icons.check, size: 15),
+                      ),
+                    )
+                  : null,
+            ),
+          ),
+        ),
+      ),
+    );
   }
+}
 
-  Future<List<Map<String, dynamic>>> _getLikes(LocalDb db) async {
-    final likes = await db.getStagedLikes();
-    return likes.map((like) => {
-      'track_id': like.trackId,
-      'title': like.title,
-      'artist': like.artist,
-      'author_url': like.authorUrl,
-      'icon_url': like.iconUrl,
-      'duration': like.duration,
-      'genre': like.genre,
-      'liked_at': like.likedAt,
-    }).toList();
-  }
+class _PaletteSwatch extends StatelessWidget {
+  const _PaletteSwatch({required this.colors, required this.size, this.child});
 
-  Future<List<Map<String, dynamic>>> _getHistory(LocalDb db) async {
-    // History is not stored in database currently, return empty list
-    return [];
-  }
+  final ColorScheme colors;
+  final double size;
+  final Widget? child;
 
-  Future<List<Map<String, dynamic>>> _getSubscriptions(LocalDb db) async {
-    final authors = await db.getAuthors();
-    return authors
-        .where((author) => author.subscribed)
-        .map((author) => {
-              'username': author.username,
-              'name': author.name,
-            })
-        .toList();
-  }
-
-  Future<List<Map<String, dynamic>>> _getBlockedAuthors(LocalDb db) async {
-    final authors = await db.getAuthors();
-    return authors
-        .where((author) => author.blocked)
-        .map((author) => {
-              'username': author.username,
-              'name': author.name,
-            })
-        .toList();
-  }
-
-  Future<List<Map<String, dynamic>>> _getBlacklist(LocalDb db) async {
-    final rows = await db.getBlacklistedTracks();
-    return rows
-        .map((row) => {
-              'track_id': row['track_id'],
-              'title': row['title'],
-              'blacklisted_at': row['blacklisted_at'],
-            })
-        .toList();
-  }
-
-  List<Author> _authorsFromBackup(Object? raw) {
-    final entries = (raw as List?) ?? const [];
-    final authors = <Author>[];
-    for (final entry in entries.whereType<Map>()) {
-      final username = entry['username'] as String?;
-      if (username == null || username.isEmpty) continue;
-      authors.add(Author(
-        username: username,
-        name: (entry['name'] as String?) ?? username,
-      ));
-    }
-    return authors;
-  }
-
-  Future<Map<String, dynamic>> _getSettings() async {
-    final prefs = await SharedPreferences.getInstance();
-    final keys = prefs.getKeys();
-    final settings = <String, dynamic>{};
-    
-    for (final key in keys) {
-      final value = prefs.get(key);
-      settings[key] = value;
-    }
-    
-    return settings;
-  }
-
-  Future<void> _restoreBackup(LocalDb db, Map<String, dynamic> data) async {
-    final d = await db.db;
-    
-    // Clear existing data
-    await d.delete('playlists');
-    await d.delete('playlist_tracks');
-    await d.delete('staged_likes');
-    
-    // Restore playlists
-    final playlists = (data['playlists'] as List?) ?? [];
-    for (final playlistData in playlists) {
-      final playlist = playlistData as Map<String, dynamic>;
-      final playlistId = await d.insert('playlists', {
-        'name': playlist['name'],
-        'description': playlist['description'],
-        'ng_id': playlist['ng_id'],
-        'created_at': playlist['created_at'],
-      });
-      
-      // Restore tracks for this playlist
-      final tracks = (playlist['tracks'] as List?) ?? [];
-      for (final trackData in tracks) {
-        final track = trackData as Map<String, dynamic>;
-        await d.insert('playlist_tracks', {
-          'playlist_id': playlistId,
-          'track_id': track['track_id'],
-          'title': track['title'],
-          'artist': track['artist'],
-          'author_url': track['author_url'],
-          'icon_url': track['icon_url'],
-          'duration': track['duration'],
-          'genre': track['genre'],
-          'mp3_url': track['mp3_url'],
-          'position': track['position'],
-          'added_at': track['added_at'],
-        });
-      }
-    }
-    
-    // Restore likes
-    final likes = (data['likes'] as List?) ?? [];
-    for (final likeData in likes) {
-      final like = likeData as Map<String, dynamic>;
-      await d.insert('staged_likes', {
-        'track_id': like['track_id'],
-        'title': like['title'],
-        'artist': like['artist'],
-        'author_url': like['author_url'],
-        'icon_url': like['icon_url'],
-        'duration': like['duration'],
-        'genre': like['genre'],
-        'liked_at': like['liked_at'],
-      });
-    }
-    
-    // Restore subscriptions and blocked authors. Backups created before
-    // these keys existed leave the current author preferences alone.
-    final hasSubscriptions = data.containsKey('subscriptions');
-    final hasBlockedAuthors = data.containsKey('blocked_authors');
-    if (hasSubscriptions) await db.clearSubscriptions();
-    if (hasBlockedAuthors) await db.clearBlockedAuthors();
-    if (hasSubscriptions) {
-      await db.importSubscriptions(
-        _authorsFromBackup(data['subscriptions']),
+  @override
+  Widget build(BuildContext context) => Ink(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(color: colors.outlineVariant),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              colors.primary,
+              colors.primary,
+              colors.surface,
+              colors.surface,
+            ],
+            stops: const [0, 0.5, 0.5, 1],
+          ),
+        ),
+        child: child,
       );
-    }
-    if (hasBlockedAuthors) {
-      await db.importBlockedAuthors(
-        _authorsFromBackup(data['blocked_authors']),
-      );
-    }
-
-    // Restore blacklist. Backups created before it was included leave the
-    // current blacklist alone.
-    if (data.containsKey('blacklist')) {
-      final blacklist = (data['blacklist'] as List?) ?? const [];
-      await d.delete('blacklisted_tracks');
-      for (final entry in blacklist.whereType<Map>()) {
-        final trackId = entry['track_id'] as String?;
-        if (trackId == null || trackId.isEmpty) continue;
-        await d.insert('blacklisted_tracks', {
-          'track_id': trackId,
-          'title': entry['title'] as String?,
-          'blacklisted_at': (entry['blacklisted_at'] as num?)?.toInt() ??
-              DateTime.now().millisecondsSinceEpoch,
-        });
-      }
-    }
-
-    // Restore settings
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.clear();
-    final settings = (data['settings'] as Map<String, dynamic>?) ?? {};
-    for (final entry in settings.entries) {
-      final key = entry.key;
-      final value = entry.value;
-      
-      if (value is bool) {
-        await prefs.setBool(key, value);
-      } else if (value is int) {
-        await prefs.setInt(key, value);
-      } else if (value is double) {
-        await prefs.setDouble(key, value);
-      } else if (value is String) {
-        await prefs.setString(key, value);
-      } else if (value is List<String>) {
-        await prefs.setStringList(key, value);
-      }
-    }
-  }
 }

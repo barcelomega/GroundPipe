@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ngmusic/data/model/track.dart';
 import 'package:ngmusic/data/repository/ng_repository.dart';
 
 void main() {
@@ -43,8 +44,7 @@ void main() {
         </div></div>
       </div>
     ''');
-    final restored =
-        NgRepository.trackFromJson(NgRepository.trackToJson(tracks.single));
+    final restored = Track.fromJson(tracks.single.toJson());
 
     expect(restored.id, '987');
     expect(restored.title, 'Cached song');

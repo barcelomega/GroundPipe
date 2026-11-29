@@ -11,17 +11,10 @@ object PlaybackCache {
     @Volatile
     var cache: SimpleCache? = null
 
-    fun clearExcept(keepKey: String) {
+    fun clearExcept(keepKey: String? = null) {
         val active = cache ?: return
         for (key in active.keys.toList()) {
             if (key == keepKey) continue
-            runCatching { active.removeResource(key) }
-        }
-    }
-
-    fun clearAll() {
-        val active = cache ?: return
-        for (key in active.keys.toList()) {
             runCatching { active.removeResource(key) }
         }
     }

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart';
@@ -9,6 +10,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../model/track.dart';
 import 'local_db.dart';
+import 'ng_repository.dart';
 
 class CacheManager {
   static CacheManager? _instance;
@@ -28,11 +30,11 @@ class CacheManager {
   final Map<String, Future<String?>> _iconLoads = {};
   String? _permanentArtworkPath;
   String? _temporaryArtworkPath;
-  String? _legacyCachePath;
+  String? _pinPath;
 
   /// Returns an already cached full cover without touching platform channels.
   String? knownArtworkPath(String trackId) {
-    final directory = _legacyCachePath;
+    final directory = _pinPath;
     if (directory == null) return null;
     for (final ext in ['webp', 'jpg', 'png']) {
       final file = File(path.join(directory, '${trackId}_art.$ext'));
@@ -41,22 +43,17 @@ class CacheManager {
     return null;
   }
 
-  /// Whether [trackId] belongs to a durable source (Likes, playlists,
-  /// Timeline or recommendations), so its icon must survive restarts.
-  bool isPersistentArtworkTrack(String trackId) =>
-      _persistentArtworkIds.contains(trackId);
-
   /// Seeds the cached directory paths in tests that cannot use platform
   /// channels.
   @visibleForTesting
   void debugSetArtworkDirectories({
     String? permanent,
     String? temporary,
-    String? legacy,
+    String? pins,
   }) {
     _permanentArtworkPath = permanent;
     _temporaryArtworkPath = temporary;
-    _legacyCachePath = legacy;
+    _pinPath = pins;
   }
 
   /// Returns an already cached icon without touching the network or platform
@@ -65,29 +62,25 @@ class CacheManager {
     for (final directory in [
       _permanentArtworkPath,
       _temporaryArtworkPath,
-      _legacyCachePath,
     ]) {
       if (directory == null) continue;
-      for (final suffix in ['icon', 'recommendation_icon']) {
-        for (final ext in ['webp', 'jpg', 'png']) {
-          final file = File(path.join(directory, '${trackId}_$suffix.$ext'));
-          if (file.existsSync()) return file.path;
-        }
+      for (final ext in ['webp', 'jpg', 'png']) {
+        final file = File(path.join(directory, '${trackId}_icon.$ext'));
+        if (file.existsSync()) return file.path;
       }
     }
     return null;
   }
 
-  /// Get cache directory
-  Future<Directory> getCacheDir() async {
-    final cached = _legacyCachePath;
+  Future<Directory> _pinDirectory() async {
+    final cached = _pinPath;
     if (cached != null) return Directory(cached);
     final appDir = await getApplicationDocumentsDirectory();
     final cacheDir = Directory(path.join(appDir.path, 'track_cache'));
     if (!await cacheDir.exists()) {
       await cacheDir.create(recursive: true);
     }
-    _legacyCachePath = cacheDir.path;
+    _pinPath = cacheDir.path;
     return cacheDir;
   }
 
@@ -103,7 +96,7 @@ class CacheManager {
 
   Future<Directory> getTemporaryArtworkDir() async {
     final cached = _temporaryArtworkPath;
-    if (cached != null) return Directory(cached);
+    if (cached != null) return Directory(cached).create(recursive: true);
     final tempDir = await getTemporaryDirectory();
     final dir = Directory(path.join(tempDir.path, 'groundpipe_artwork'));
     if (!await dir.exists()) await dir.create(recursive: true);
@@ -111,39 +104,31 @@ class CacheManager {
     return dir;
   }
 
-  /// Wipes the per-launch artwork store.
-  Future<void> clearTemporaryArtwork() async {
-    try {
-      final temporaryDir = await getTemporaryArtworkDir();
-      if (await temporaryDir.exists()) {
-        await temporaryDir.delete(recursive: true);
-      }
-    } catch (_) {}
-    _temporaryArtworkPath = null;
-  }
-
   /// Starts a fresh temporary artwork store and re-synchronises the permanent
   /// one. Call once at startup.
   Future<void> initializeArtworkCaches() async {
     try {
-      await clearTemporaryArtwork();
-      await getTemporaryArtworkDir();
-    } catch (_) {}
-    await syncPermanentArtwork();
+      await _syncPermanentArtworkOnce(startup: true);
+      final temporary = await getTemporaryArtworkDir();
+      await temporary.delete(recursive: true);
+      await temporary.create(recursive: true);
+    } on Exception {
+      // Leave remaining previews in place if reconciliation was interrupted.
+    }
   }
 
-  Future<void> syncPermanentArtwork() =>
-      _persistentSync ??= _runPermanentArtworkSync();
+  Future<void> syncPermanentArtwork() {
+    _syncDebounce?.cancel();
+    _syncDebounce = null;
+    if (_persistentSync != null) _persistentSyncQueued = true;
+    return _persistentSync ??= _runPermanentArtworkSync();
+  }
 
   /// Fire-and-forget variant used after likes, playlists, Timeline,
   /// recommendation sets or cached previews change.
   void schedulePermanentArtworkSync() {
     _syncDebounce ??= Timer(const Duration(seconds: 1), () {
       _syncDebounce = null;
-      if (_persistentSync != null) {
-        _persistentSyncQueued = true;
-        return;
-      }
       unawaited(syncPermanentArtwork());
     });
   }
@@ -161,59 +146,78 @@ class CacheManager {
     }
   }
 
-  Future<void> _syncPermanentArtworkOnce() async {
-    final ids = await _db.getPersistentArtworkTrackIds();
+  Future<void> _syncPermanentArtworkOnce({bool startup = false}) async {
+    final pinned = await _db.getCachedTrackIds();
+    final ids = {...await _db.getPersistentArtworkTrackIds(), ...pinned};
     _persistentArtworkIds = Set.unmodifiable(ids);
     final permanentDir = await getPermanentArtworkDir();
     final temporaryDir = await getTemporaryArtworkDir();
-    final legacyDir = await getCacheDir();
 
-    // Promote previews that were cached before their track joined a durable
-    // source. Missing artwork is loaded lazily when the track is displayed.
-    for (final id in ids) {
-      if (await _hasArtwork(permanentDir, id)) continue;
-      final temporary = await _findArtwork(temporaryDir, id, 'icon');
-      if (temporary != null) {
-        await _adoptArtwork(temporary, permanentDir);
+    // Scan files once. Querying every possible filename for every playlist
+    // entry is expensive, especially when only a few previews exist.
+    final permanentIds = <String>{};
+    await for (final file in permanentDir.list()) {
+      if (file is! File) continue;
+      final name = path.basename(file.path);
+      if (startup && name.endsWith('.part')) {
+        await file.delete();
         continue;
       }
-      final legacyRecommendation =
-          await _findArtwork(legacyDir, id, 'recommendation_icon');
-      if (legacyRecommendation != null) {
-        await _adoptArtwork(legacyRecommendation, permanentDir);
+      final id = _previewPattern.firstMatch(name)?.group(1);
+      if (id == null) continue;
+      if (ids.contains(id)) {
+        if (startup && name.contains('_recommendation_icon.')) {
+          await _migratePreview(file, permanentDir, id);
+        }
+        permanentIds.add(id);
+      } else {
+        await _deleteIfPresent(file);
       }
     }
-
-    // Older builds kept previews in the audio cache directory. Drop the ones
-    // that no durable source or offline track needs any more.
-    final retainedIds = {...ids, ...await _db.getCachedTrackIds()};
-    final previewPattern =
-        RegExp(r'^(.+?)_(?:recommendation_icon|icon)\.(?:webp|jpg|png)$');
-    await for (final entity in legacyDir.list()) {
-      if (entity is! File) continue;
-      final match = previewPattern.firstMatch(path.basename(entity.path));
-      if (match == null || retainedIds.contains(match.group(1))) continue;
-      try {
-        await entity.delete();
-      } catch (_) {}
-    }
-
-    await for (final entity in permanentDir.list()) {
-      if (entity is! File) continue;
-      final match =
-          RegExp(r'^(.+?)_(?:recommendation_icon|icon)\.(?:webp|jpg|png)$')
-              .firstMatch(path.basename(entity.path));
-      if (match == null || ids.contains(match.group(1))) continue;
-      try {
-        await entity.delete();
-      } catch (_) {}
+    final pinDir = startup ? await _pinDirectory() : null;
+    for (final dir in [temporaryDir, if (pinDir != null) pinDir]) {
+      await for (final file in dir.list()) {
+        if (file is! File) continue;
+        final name = path.basename(file.path);
+        if (dir == pinDir) {
+          final owner = _pinFilePattern.firstMatch(name)?.group(1);
+          if (name.endsWith('.part') ||
+              owner != null && !pinned.contains(owner)) {
+            await file.delete();
+            continue;
+          }
+        }
+        final id = _previewPattern.firstMatch(name)?.group(1);
+        if (id == null) continue;
+        if (ids.contains(id) && !permanentIds.contains(id)) {
+          if (startup) {
+            await _migratePreview(file, permanentDir, id);
+          } else if (await _copyPreview(file, permanentDir, id) == null) {
+            continue;
+          }
+          permanentIds.add(id);
+        } else if (dir == pinDir) {
+          await _deleteIfPresent(file);
+        }
+      }
     }
   }
 
-  /// Immediately drop artwork belonging to [trackIds] if they no longer
-  /// belong to a durable source or an offline track. Used after clearing
-  /// Likes so removed covers do not linger in the permanent or per-launch
-  /// stores until the next background sync.
+  static final _previewPattern =
+      RegExp(r'^(.+?)_(?:recommendation_icon|icon)\.(?:webp|jpg|png)$');
+  static final _pinFilePattern =
+      RegExp(r'^(.+?)(?:\.mp3|_art\.(?:webp|jpg|png))$');
+
+  static Future<void> _deleteIfPresent(File file) async {
+    try {
+      await file.delete();
+    } on PathNotFoundException {
+      // The OS or a concurrent cleanup may have removed this cache entry.
+    }
+  }
+
+  /// Drop previews discarded by a bulk edit without probing every possible
+  /// filename for every track in the old list.
   Future<void> removeArtworkForTrackIds(Iterable<String> trackIds) async {
     final ids = trackIds.toSet();
     if (ids.isEmpty) return;
@@ -224,213 +228,150 @@ class CacheManager {
     final discarded = ids.where((id) => !retained.contains(id)).toSet();
     if (discarded.isEmpty) return;
 
-    final dirs = [
+    for (final dir in [
       await getPermanentArtworkDir(),
-      await getTemporaryArtworkDir(),
-      await getCacheDir(),
-    ];
-    for (final id in discarded) {
-      for (final dir in dirs) {
-        for (final suffix in ['icon', 'recommendation_icon', 'art']) {
-          for (final ext in ['webp', 'jpg', 'png']) {
-            final file = File(path.join(dir.path, '${id}_$suffix.$ext'));
-            try {
-              if (await file.exists()) await file.delete();
-            } catch (_) {}
-          }
+      await getTemporaryArtworkDir()
+    ]) {
+      await for (final file in dir.list()) {
+        if (file is File &&
+            discarded.contains(_previewPattern
+                .firstMatch(path.basename(file.path))
+                ?.group(1))) {
+          await _deleteIfPresent(file);
         }
       }
     }
   }
 
-  Future<bool> _hasArtwork(Directory dir, String trackId) async {
-    for (final suffix in ['icon', 'recommendation_icon']) {
-      if (await _findArtwork(dir, trackId, suffix) != null) return true;
+  int _copyNumber = 0;
+
+  Future<String?> _copyPreview(File source, Directory target, String id) async {
+    final dest = File(
+        path.join(target.path, '${id}_icon${path.extension(source.path)}'));
+    if (await dest.exists()) return dest.path;
+    final part = File('${dest.path}.${_copyNumber++}.part');
+    try {
+      await source.copy(part.path);
+      await part.rename(dest.path);
+      return dest.path;
+    } on FileSystemException {
+      return null;
+    } finally {
+      await _deleteIfPresent(part);
+    }
+  }
+
+  Future<String?> getCachedPath(String trackId) async {
+    return (await _validPin(trackId))?['local_path'] as String?;
+  }
+
+  Future<bool> areTracksCached(Iterable<String> trackIds) async {
+    final remaining = trackIds.toSet();
+    if (remaining.isEmpty) return false;
+    final d = await _db.db;
+    final rows = await d.query('cached_tracks',
+        columns: ['track_id', 'local_path', 'size']);
+    for (final row in rows) {
+      if (!remaining.remove(row['track_id'])) continue;
+      if (await _pinnedFileSize(row) == null) return false;
+      if (remaining.isEmpty) return true;
     }
     return false;
   }
 
-  Future<File?> _findArtwork(
-    Directory dir,
-    String trackId,
-    String suffix,
-  ) async {
-    for (final ext in ['webp', 'jpg', 'png']) {
-      final file = File(path.join(dir.path, '${trackId}_$suffix.$ext'));
-      if (await file.exists()) return file;
+  Future<Track?> getPinnedTrack(String trackId) async {
+    final row = await _validPin(trackId);
+    return row == null ? null : _pinnedTrack(row);
+  }
+
+  Future<Map<String, Object?>?> _validPin(String trackId) async {
+    final d = await _db.db;
+    return d.transaction((txn) async {
+      final rows = await txn.query('cached_tracks',
+          where: 'track_id = ?', whereArgs: [trackId], limit: 1);
+      if (rows.isEmpty) return null;
+      if (await _pinnedFileSize(rows.single) != null) return rows.single;
+      await txn
+          .delete('cached_tracks', where: 'track_id = ?', whereArgs: [trackId]);
+      return null;
+    });
+  }
+
+  Future<void> _migratePreview(
+      File file, Directory permanent, String id) async {
+    if (await _copyPreview(file, permanent, id) == null) {
+      throw FileSystemException('Could not preserve preview', file.path);
     }
-    return null;
+    await _deleteIfPresent(file);
   }
 
-  Future<void> _adoptArtwork(File source, Directory targetDir) async {
-    final target = File(path.join(targetDir.path, path.basename(source.path)));
-    if (await target.exists()) return;
-    try {
-      // Copy instead of moving: widgets may still reference the source path
-      // for the rest of this session, and the temporary store is wiped on the
-      // next launch anyway.
-      await source.copy(target.path);
-    } catch (_) {}
+  /// Older pins may lack a recorded size. Never treat a partial or empty MP3
+  /// as an offline source, even if the database row survived.
+  Future<int?> _pinnedFileSize(Map<String, Object?> row) async {
+    final file = await File(row['local_path'] as String).stat();
+    final expected = row['size'] as int? ?? 0;
+    if (file.type != FileSystemEntityType.file ||
+        file.size <= 0 ||
+        (expected > 0 && expected != file.size)) {
+      return null;
+    }
+    return file.size;
   }
 
-  /// Check if track is cached
-  Future<bool> isCached(String trackId) async {
+  Future<String?> _storedArtwork(String trackId) async {
     final d = await _db.db;
-    final result = await d.query(
-      'cached_tracks',
-      where: 'track_id = ?',
-      whereArgs: [trackId],
-      limit: 1,
-    );
-    if (result.isEmpty) return false;
-    return File(result.first['local_path'] as String).exists();
+    final rows = await d.query('cached_tracks',
+        columns: ['icon_url'],
+        where: 'track_id = ?',
+        whereArgs: [trackId],
+        limit: 1);
+    if (rows.isEmpty) return null;
+    return await _existingLocalIcon(rows.single['icon_url'] as String?) ??
+        knownIconPath(trackId);
   }
 
-  /// Get local path for cached track
-  Future<String?> getCachedPath(String trackId) async {
-    final d = await _db.db;
-    final result = await d.query(
-      'cached_tracks',
-      where: 'track_id = ?',
-      whereArgs: [trackId],
-      limit: 1,
-    );
-    if (result.isEmpty) return null;
-    final localPath = result.first['local_path'] as String;
-    return await File(localPath).exists() ? localPath : null;
-  }
-
-  static bool _isLocalPath(String value) {
-    if (value.isEmpty) return false;
-    if (value.startsWith('file:')) return true;
-    if (value.contains('://')) return false;
-    return value.startsWith('/') || RegExp(r'^[A-Za-z]:[\\/]').hasMatch(value);
-  }
-
-  static String _plainPath(String value) {
-    if (!value.startsWith('file:')) return value;
-    var plain = value.substring('file:'.length);
-    if (plain.startsWith('//')) plain = plain.substring(2);
-    return Uri.decodeComponent(plain);
+  Future<String?> _existingLocalIcon(String? icon) async {
+    final local = Track.localPathFrom(icon ?? '');
+    return local != null && await File(local).exists() ? local : null;
   }
 
   /// Local full-size artwork for a cached track, whichever edition saved it.
   Future<String?> getCachedArtworkPath(String trackId) async {
-    final d = await _db.db;
-    final rows = await d.query(
-      'cached_tracks',
-      columns: ['icon_url'],
-      where: 'track_id = ?',
-      whereArgs: [trackId],
-      limit: 1,
-    );
-    final icon = rows.isEmpty ? '' : (rows.first['icon_url'] as String? ?? '');
-    final cacheDir = await getCacheDir();
-    for (final ext in ['webp', 'jpg', 'png']) {
-      final file = File(path.join(cacheDir.path, '${trackId}_art.$ext'));
-      if (await file.exists()) return file.path;
-    }
-    if (_isLocalPath(icon)) {
-      final plain = _plainPath(icon);
-      if (await File(plain).exists()) return plain;
-    }
-    return null;
+    await _pinDirectory();
+    return knownArtworkPath(trackId) ?? await _storedArtwork(trackId);
   }
 
-  /// Local reduced-size artwork, used by the mini player and compact lists.
-  Future<String?> getCachedIconPath(String trackId) async {
-    final permanentDir = await getPermanentArtworkDir();
-    final temporaryDir = await getTemporaryArtworkDir();
-    for (final directory in [
-      permanentDir,
-      temporaryDir,
-      await getCacheDir(),
-    ]) {
-      for (final suffix in ['icon', 'recommendation_icon']) {
-        final file = await _findArtwork(directory, trackId, suffix);
-        if (file == null) continue;
-        if (directory.path == temporaryDir.path) {
-          await _touchTemporaryArtwork(file);
-        }
-        return file.path;
-      }
-    }
-    final d = await _db.db;
-    final rows = await d.query(
-      'cached_tracks',
-      columns: ['icon_url'],
-      where: 'track_id = ?',
-      whereArgs: [trackId],
-      limit: 1,
-    );
-    if (rows.isNotEmpty) {
-      final icon = rows.first['icon_url'] as String? ?? '';
-      if (_isLocalPath(icon)) {
-        final plain = _plainPath(icon);
-        if (await File(plain).exists()) return plain;
-      }
-    }
-    return null;
-  }
-
-  /// Persist artwork for tracks that belong to durable user-visible sources.
-  Future<String?> cachePermanentTrackIcon(Track track) async {
-    final cacheDir = await getPermanentArtworkDir();
-    return _cacheIcon(track, cacheDir);
-  }
-
-  /// Store transient artwork under a bounded, per-launch cache directory.
-  Future<String?> cacheTemporaryTrackIcon(Track track) async {
-    final cacheDir = await getTemporaryArtworkDir();
-    final icon =
-        await _cacheIcon(track, cacheDir, suffix: 'icon', temporary: true);
-    if (icon != null && path.isWithin(cacheDir.path, icon)) {
-      // The track may belong to Likes, a playlist, Timeline or a saved
-      // recommendation set; promote the preview before the next launch wipes
-      // the temporary store.
-      schedulePermanentArtworkSync();
-    }
-    return icon;
-  }
-
-  /// Resolves a track icon through the app's own artwork store, coalescing
-  /// concurrent requests for the same track so a list never downloads the
-  /// same preview more than once.
-  Future<String?> resolveTrackIcon(
-    Track track, {
-    bool persistent = false,
-  }) {
-    final key = '${track.id}:$persistent';
-    final pending = _iconLoads[key];
-    if (pending != null) return pending;
-    final future = (persistent
-            ? cachePermanentTrackIcon(track)
-            : cacheTemporaryTrackIcon(track))
-        .whenComplete(() {
-      _iconLoads.remove(key);
+  /// One download per ID, even if a transient row and a durable list ask
+  /// together. A durable caller can promote the shared result without HTTP.
+  Future<String?> resolveTrackIcon(Track track,
+      {bool persistent = false}) async {
+    final durable = persistent || _persistentArtworkIds.contains(track.id);
+    final load = _iconLoads.putIfAbsent(track.id, () async {
+      final target = durable
+          ? await getPermanentArtworkDir()
+          : await getTemporaryArtworkDir();
+      return _cacheIcon(track, target, temporary: !durable);
     });
-    _iconLoads[key] = future;
-    return future;
+    try {
+      final icon = await load;
+      if (!durable || icon == null) return icon;
+      final permanent = await getPermanentArtworkDir();
+      if (path.isWithin(permanent.path, icon)) return icon;
+      return await _copyPreview(File(icon), permanent, track.id) ?? icon;
+    } finally {
+      if (identical(_iconLoads[track.id], load)) _iconLoads.remove(track.id);
+    }
   }
 
-  /// Persist the exact recommendation artwork, caching the reduced preview.
-  Future<String?> cacheRecommendationIcon(Track track) async {
-    final cacheDir = await getPermanentArtworkDir();
-    final icon = await _cacheIcon(
-      track,
-      cacheDir,
-      suffix: 'recommendation_icon',
-    );
-    if (icon == null) return null;
-    final d = await _db.db;
-    final rows = await d.query('cached_tracks',
-        columns: ['track_id'],
-        where: 'track_id = ?',
-        whereArgs: [track.id],
-        limit: 1);
-    if (rows.isNotEmpty) return icon;
-    track.iconUrl = icon;
-    return icon;
+  Future<void> preloadPermanentIcons(List<Track> tracks) async {
+    for (final track in tracks) {
+      try {
+        await resolveTrackIcon(track, persistent: true);
+      } on Exception {
+        // A missing preview does not invalidate the recommendation set.
+      }
+    }
+    schedulePermanentArtworkSync();
   }
 
   Future<void> _touchTemporaryArtwork(File file) async {
@@ -443,8 +384,7 @@ class CacheManager {
     final entries = <({File file, int bytes, DateTime modified})>[];
     await for (final entity in cacheDir.list()) {
       if (entity is! File ||
-          !RegExp(r'^.+_(?:recommendation_icon|icon)\.(?:webp|jpg|png)$')
-              .hasMatch(path.basename(entity.path))) {
+          !_previewPattern.hasMatch(path.basename(entity.path))) {
         continue;
       }
       try {
@@ -466,45 +406,33 @@ class CacheManager {
     }
   }
 
-  /// Remove recommendation-only preview files that no current source uses.
-  Future<void> pruneRecommendationIcons(Set<String> usedTrackIds) async {
-    final cacheDir = await getCacheDir();
-    final pinnedTrackIds = await _db.getCachedTrackIds();
-    final retainedIds = {...usedTrackIds, ...pinnedTrackIds};
-    await for (final entity in cacheDir.list()) {
-      if (entity is! File) continue;
-      final match = RegExp(r'^(\d+)_recommendation_icon\.(webp|jpg|png)$')
-          .firstMatch(path.basename(entity.path));
-      if (match == null || retainedIds.contains(match.group(1))) continue;
-      try {
-        await entity.delete();
-      } catch (_) {}
-    }
-    final cachedAudioIds = await _db.getCachedTrackIds();
-    await for (final entity in cacheDir.list()) {
-      if (entity is! File) continue;
-      final match = RegExp(r'^(\d+)_art\.(webp|jpg|png)$')
-          .firstMatch(path.basename(entity.path));
-      if (match == null || cachedAudioIds.contains(match.group(1))) continue;
-      try {
-        await entity.delete();
-      } catch (_) {}
-    }
+  /// Cache a track
+  Future<String?> cacheTrack(Track track,
+          {void Function(int, int)? onProgress}) =>
+      _mutatePins(() => _pin(track, onProgress: onProgress));
+
+  Future<void> _pinTail = Future.value();
+
+  Future<T> _mutatePins<T>(Future<T> Function() operation) {
+    final result = _pinTail.then((_) => operation());
+    _pinTail = result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return result;
   }
 
-  /// Cache a track
-  Future<String?> cacheTrack(
+  Future<String?> _pin(
     Track track, {
     void Function(int received, int total)? onProgress,
   }) async {
-    final mp3Url = track.mp3Url;
+    final existing = await getCachedPath(track.id);
+    if (existing != null) return existing;
+    final mp3Url = await NgRepository().getMp3Url(track);
     if (mp3Url == null || mp3Url.isEmpty) return null;
 
     File? partial;
     IOSink? sink;
     final client = http.Client();
     try {
-      final cacheDir = await getCacheDir();
+      final cacheDir = await _pinDirectory();
       final filename = '${track.id}.mp3';
       final file = File(path.join(cacheDir.path, filename));
       final download = File('${file.path}.part');
@@ -518,7 +446,12 @@ class CacheManager {
       final response =
           await client.send(request).timeout(const Duration(seconds: 30));
 
-      if (response.statusCode != 200) return null;
+      final type = response.headers['content-type']?.toLowerCase() ?? '';
+      if (response.statusCode != 200 ||
+          type.startsWith('text/') ||
+          type.startsWith('application/json')) {
+        return null;
+      }
 
       final contentLength = response.contentLength ?? 0;
       var receivedBytes = 0;
@@ -538,9 +471,6 @@ class CacheManager {
         return null;
       }
 
-      // Save the cover before publishing so cached tracks work offline.
-      final artworkPath = await _cacheArtwork(track, cacheDir);
-
       // Publish the file only after its complete download and database write.
       final d = await _db.db;
       await d.transaction((txn) async {
@@ -551,7 +481,7 @@ class CacheManager {
             'title': track.title,
             'artist': track.artist,
             'genre': track.genre,
-            'icon_url': artworkPath ?? track.iconUrl,
+            'icon_url': track.iconUrl,
             'duration': track.duration,
             'audio_type': track.audioType,
             'score': track.score,
@@ -565,6 +495,13 @@ class CacheManager {
         await download.rename(file.path);
       });
 
+      // The pin is usable even if the optional preview/cover cannot be fetched.
+      try {
+        await _ensurePinnedArtwork(track, cacheDir);
+      } on Exception {
+        // Backfill retries missing artwork on a later visit.
+      }
+      schedulePermanentArtworkSync();
       return file.path;
     } catch (_) {
       return null;
@@ -577,27 +514,32 @@ class CacheManager {
     }
   }
 
-  /// Save both the large cover and the reduced icon next to the audio.
-  Future<String?> _cacheArtwork(Track track, Directory cacheDir) async {
-    final iconPath = await _cacheIcon(track, cacheDir);
-    for (final ext in ['webp', 'jpg', 'png']) {
-      final existing = File(path.join(cacheDir.path, '${track.id}_art.$ext'));
-      if (await existing.exists()) return existing.path;
+  Future<bool> _ensurePinnedArtwork(Track track, Directory cacheDir) async {
+    final existingIcon = knownIconPath(track.id);
+    final preview = await resolveTrackIcon(track, persistent: true);
+    final addedIcon = preview != null && existingIcon != preview;
+    final url = track.remoteCoverUrl;
+    if (knownArtworkPath(track.id) != null ||
+        (url == track.previewIconUrl && preview != null)) {
+      return addedIcon;
     }
+    final cover =
+        await _downloadArtworkCandidates(cacheDir, '${track.id}_art', {url});
+    return cover != null || addedIcon;
+  }
 
-    final candidates = <String>{
-      track.remoteCoverUrl,
-      ...track.artworkUrls,
-    };
+  Future<String?> _downloadArtworkCandidates(
+      Directory directory, String stem, Iterable<String> candidates) async {
     for (final remote in candidates) {
-      if (remote.isEmpty || !remote.contains('://')) continue;
-      final clean = remote.split('?').first;
-      final ext = _extensionFor(clean);
-      final file = File(path.join(cacheDir.path, '${track.id}_art.$ext'));
-      final saved = await _downloadArtwork(clean, file);
-      if (saved) return file.path;
+      final uri = Uri.tryParse(remote);
+      if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) {
+        continue;
+      }
+      final file =
+          File(path.join(directory.path, '$stem.${_extensionFor(uri.path)}'));
+      if (await _downloadArtwork(uri, file)) return file.path;
     }
-    return iconPath;
+    return null;
   }
 
   /// Save the listing preview (the round disc) for compact widgets such as
@@ -605,70 +547,26 @@ class CacheManager {
   Future<String?> _cacheIcon(
     Track track,
     Directory cacheDir, {
-    String suffix = 'icon',
     bool temporary = false,
   }) async {
-    final existing = await _findArtwork(cacheDir, track.id, suffix);
-    if (existing != null) {
-      if (temporary) await _touchTemporaryArtwork(existing);
-      return existing.path;
-    }
-    if (temporary) {
-      final permanent =
-          await _findArtwork(await getPermanentArtworkDir(), track.id, suffix);
-      if (permanent != null) return permanent.path;
-    } else {
-      // A preview may already be in the per-launch store; promote it instead
-      // of downloading the same icon again for a durable list.
-      final transient =
-          await _findArtwork(await getTemporaryArtworkDir(), track.id, suffix);
-      if (transient != null) {
-        final ext = path.extension(transient.path).replaceFirst('.', '');
-        final destination =
-            File(path.join(cacheDir.path, '${track.id}_$suffix.$ext'));
-        try {
-          await transient.copy(destination.path);
-          return destination.path;
-        } catch (_) {}
-      }
-    }
-    if (track.hasLocalIcon) {
-      final local = File(track.localIconPath);
-      if (await local.exists()) {
-        if (temporary || path.isWithin(cacheDir.path, local.path)) {
-          return local.path;
+    final cached =
+        knownIconPath(track.id) ?? await _existingLocalIcon(track.iconUrl);
+    if (cached != null) {
+      if (temporary || path.isWithin(cacheDir.path, cached)) {
+        if (temporary && path.isWithin(cacheDir.path, cached)) {
+          await _touchTemporaryArtwork(File(cached));
         }
-        // Keep a permanent copy so pruning the original (for example a
-        // transient listing file) cannot orphan this track's artwork.
-        final ext = path.extension(local.path).replaceFirst('.', '');
-        final destination =
-            File(path.join(cacheDir.path, '${track.id}_$suffix.$ext'));
-        try {
-          await local.copy(destination.path);
-          return destination.path;
-        } catch (_) {
-          return local.path;
-        }
+        return cached;
       }
+      final copy = await _copyPreview(File(cached), cacheDir, track.id);
+      if (copy != null) return copy;
     }
-    final candidates = <String>{
-      track.previewIconUrl,
-      ...track.remoteArtworkUrls,
-      track.iconUrl,
-      track.aIconUrl,
-      track.remoteCoverUrl,
-    };
-    for (final remote in candidates) {
-      if (remote.isEmpty || !remote.contains('://')) continue;
-      final clean = remote.split('?').first;
-      final ext = _extensionFor(clean);
-      final file = File(path.join(cacheDir.path, '${track.id}_$suffix.$ext'));
-      if (await _downloadArtwork(clean, file)) {
-        if (temporary) await _enforceTemporaryArtworkBudget(cacheDir);
-        return file.path;
-      }
+    final saved = await _downloadArtworkCandidates(
+        cacheDir, '${track.id}_icon', track.remoteArtworkUrls);
+    if (temporary && saved != null) {
+      await _enforceTemporaryArtworkBudget(cacheDir);
     }
-    return null;
+    return saved;
   }
 
   static String _extensionFor(String url) {
@@ -677,11 +575,11 @@ class CacheManager {
     return 'webp';
   }
 
-  Future<bool> _downloadArtwork(String url, File file) async {
+  Future<bool> _downloadArtwork(Uri url, File file) async {
     File? partial;
     try {
       final response = await http.get(
-        Uri.parse(url),
+        url,
         headers: {
           'User-Agent': 'Mozilla/5.0',
           'Accept': 'image/*',
@@ -689,6 +587,15 @@ class CacheManager {
         },
       ).timeout(const Duration(seconds: 10));
       if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
+        // Some CDNs return an HTML error page with status 200. Do not turn
+        // that into a permanent icon which every subsequent lookup will hit.
+        final codec =
+            await ui.instantiateImageCodec(response.bodyBytes, targetWidth: 1);
+        try {
+          (await codec.getNextFrame()).image.dispose();
+        } finally {
+          codec.dispose();
+        }
         // Write to a sidecar and rename it into place. Otherwise a list can
         // see the final path while it is still half-written, fail to decode
         // it, and keep the broken image until the widget is rebuilt.
@@ -718,206 +625,114 @@ class CacheManager {
         _backfillFuture = null;
       });
 
-  static const _iconVersionFile = '.artwork_icons_v2';
-
-  /// Earlier builds could save the square full cover as the compact icon.
-  /// Drop those once so they can be replaced with the round listing preview.
-  Future<void> _resetLegacyIcons(Directory cacheDir) async {
-    final marker = File(path.join(cacheDir.path, _iconVersionFile));
-    if (await marker.exists()) return;
-    await for (final entity in cacheDir.list()) {
-      if (entity is File &&
-          RegExp(r'_icon\.(webp|jpg|png)$').hasMatch(entity.path)) {
-        try {
-          await entity.delete();
-        } catch (_) {}
-      }
-    }
-    try {
-      await marker.writeAsString('2', flush: true);
-    } catch (_) {}
-  }
-
   Future<bool> _backfillArtwork() async {
     final d = await _db.db;
     final rows = await d.query('cached_tracks');
-    final cacheDir = await getCacheDir();
-    await _resetLegacyIcons(cacheDir);
+    final dir = await _pinDirectory();
     var changed = false;
     for (final row in rows) {
-      final trackId = row['track_id'] as String;
-      final icon = row['icon_url'] as String? ?? '';
-      if (_isLocalPath(icon) && await File(_plainPath(icon)).exists()) {
-        var hasIcon = false;
-        for (final ext in ['webp', 'jpg', 'png']) {
-          if (await File(path.join(cacheDir.path, '${trackId}_icon.$ext'))
-              .exists()) {
-            hasIcon = true;
-            break;
-          }
-        }
-        if (hasIcon) continue;
-        final track = Track(
-          id: trackId,
-          title: row['title'] as String? ?? '',
-          artist: row['artist'] as String? ?? '',
-          genre: row['genre'] as String? ?? '',
-          iconUrl: '',
-          duration: row['duration'] as int? ?? 0,
-          audioType: row['audio_type'] as int? ?? 3,
-        );
-        if (await _cacheIcon(track, cacheDir) == null) break;
-        changed = true;
-        continue;
-      }
-      final track = Track(
-        id: trackId,
-        title: row['title'] as String? ?? '',
-        artist: row['artist'] as String? ?? '',
-        genre: row['genre'] as String? ?? '',
-        iconUrl: icon,
-        duration: row['duration'] as int? ?? 0,
-        audioType: row['audio_type'] as int? ?? 3,
-      );
-      final savedPath = await _cacheArtwork(track, cacheDir);
-      if (savedPath == null) {
-        break; // Most likely offline; do not stall startup.
-      }
-      await d.update('cached_tracks', {'icon_url': savedPath},
-          where: 'track_id = ?', whereArgs: [track.id]);
-      changed = true;
+      final track = _pinnedTrack(row);
+      // Recheck inside the write queue: a user may have unpinned this row.
+      final updated = await _mutatePins(() async {
+        if (await getCachedPath(track.id) == null) return false;
+        return _ensurePinnedArtwork(track, dir);
+      });
+      changed = changed || updated;
     }
     return changed;
   }
 
-  /// Remove cached track
-  Future<bool> removeCachedTrack(String trackId) async {
-    final localPath = await getCachedPath(trackId);
-    if (localPath == null) return false;
-
-    try {
-      final file = File(localPath);
-      if (await file.exists()) {
-        await file.delete();
-      }
-      final cacheDir = await getCacheDir();
-      for (final suffix in ['art', 'icon']) {
-        for (final ext in ['webp', 'jpg', 'png']) {
-          final artwork =
-              File(path.join(cacheDir.path, '${trackId}_$suffix.$ext'));
-          if (await artwork.exists()) await artwork.delete();
-        }
-      }
-
-      final d = await _db.db;
-      await d.delete(
-        'cached_tracks',
-        where: 'track_id = ?',
-        whereArgs: [trackId],
-      );
-
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  /// Get all cached tracks with full metadata
-  Future<List<Track>> getCachedTracks() async {
-    final d = await _db.db;
-    final rows = await d.query('cached_tracks', orderBy: 'cached_at DESC');
-    final tracks = <Track>[];
-    for (final row in rows) {
-      final trackId = row['track_id'] as String;
-      final storedIcon = row['icon_url'] as String? ?? '';
-      final cover = await getCachedArtworkPath(trackId);
-      final icon = await getCachedIconPath(trackId);
-      tracks.add(Track(
-        id: trackId,
+  Track _pinnedTrack(Map<String, Object?> row) => Track(
+        id: row['track_id'] as String,
         title: row['title'] as String,
         artist: row['artist'] as String,
         genre: row['genre'] as String? ?? '',
-        iconUrl: icon ?? storedIcon,
-        localCoverPath: cover,
+        iconUrl: row['icon_url'] as String? ?? '',
         duration: row['duration'] as int? ?? 0,
         audioType: row['audio_type'] as int? ?? 3,
         score: row['score'] as String?,
         authorUrl: row['author_url'] as String?,
-        mp3Url: row['local_path'] as String, // Local path for playback
-      ));
-    }
-    return tracks;
-  }
-
-  /// Get cache info (id, size, cached_at)
-  Future<List<CachedTrackInfo>> getCachedTracksInfo() async {
-    final d = await _db.db;
-    final rows = await d.query(
-      'cached_tracks',
-      columns: ['track_id', 'local_path', 'cached_at', 'size'],
-      orderBy: 'cached_at DESC',
-    );
-    return rows.map((row) => CachedTrackInfo.fromMap(row)).toList();
-  }
-
-  /// Get total cache size
-  Future<int> getCacheSize() async {
-    final d = await _db.db;
-    final result = await d.rawQuery(
-      'SELECT SUM(size) as total FROM cached_tracks',
-    );
-    if (result.isEmpty) return 0;
-    return (result.first['total'] as int?) ?? 0;
-  }
-
-  /// Clear all cache
-  Future<void> clearCache() async {
-    final cacheDir = await getCacheDir();
-    if (await cacheDir.exists()) {
-      await cacheDir.delete(recursive: true);
-      await cacheDir.create(recursive: true);
-    }
-
-    final d = await _db.db;
-    await d.delete('cached_tracks');
-  }
-
-  /// Clear cache up to target size (removes oldest first)
-  Future<void> clearCacheToSize(int targetBytes) async {
-    final currentSize = await getCacheSize();
-    if (currentSize <= targetBytes) return;
-
-    var toRemove = currentSize - targetBytes;
-    final cachedInfo = await getCachedTracksInfo();
-
-    // Sort by oldest first
-    cachedInfo.sort((a, b) => a.cachedAt.compareTo(b.cachedAt));
-
-    for (final info in cachedInfo) {
-      if (toRemove <= 0) break;
-      await removeCachedTrack(info.trackId);
-      toRemove -= info.size;
-    }
-  }
-}
-
-class CachedTrackInfo {
-  final String trackId;
-  final String localPath;
-  final int cachedAt;
-  final int size;
-
-  CachedTrackInfo({
-    required this.trackId,
-    required this.localPath,
-    required this.cachedAt,
-    required this.size,
-  });
-
-  factory CachedTrackInfo.fromMap(Map<String, dynamic> map) => CachedTrackInfo(
-        trackId: map['track_id'] as String,
-        localPath: map['local_path'] as String,
-        cachedAt: map['cached_at'] as int,
-        size: map['size'] as int,
       );
+
+  Future<bool> removeCachedTrack(String trackId) => _mutatePins(() async {
+        final removed = await _removePin(trackId);
+        if (removed) await syncPermanentArtwork();
+        return removed;
+      });
+
+  Future<int> removeCachedTracks(Set<String> trackIds) => _mutatePins(() async {
+        var removed = 0;
+        try {
+          for (final trackId in trackIds) {
+            try {
+              if (await _removePin(trackId)) removed++;
+            } on FileSystemException {
+              // Count this track as not removed and continue the batch.
+            }
+          }
+          return removed;
+        } finally {
+          if (removed > 0) await syncPermanentArtwork();
+        }
+      });
+
+  Future<bool> _removePin(String trackId) async {
+    final d = await _db.db;
+    final rows = await d.query('cached_tracks',
+        columns: ['local_path'], where: 'track_id = ?', whereArgs: [trackId]);
+    if (rows.isEmpty) return false;
+    await _deleteIfPresent(File(rows.single['local_path'] as String));
+    final dir = await _pinDirectory();
+    for (final ext in ['webp', 'jpg', 'png']) {
+      await _deleteIfPresent(File(path.join(dir.path, '${trackId}_art.$ext')));
+    }
+    await d.delete('cached_tracks',
+        where: 'track_id = ?', whereArgs: [trackId]);
+    return true;
+  }
+
+  /// One snapshot drives both the list and its size label. Repair dangling
+  /// rows rather than counting files which cannot be played offline.
+  Future<({List<Track> tracks, int bytes})> getCachedTracks() async {
+    final d = await _db.db;
+    final rows = await d.query('cached_tracks', orderBy: 'cached_at DESC');
+    await _pinDirectory();
+    await getPermanentArtworkDir();
+    final tracks = <Track>[];
+    var bytes = 0;
+    for (final row in rows) {
+      final track = _pinnedTrack(row);
+      final size = await _pinnedFileSize(row);
+      if (size == null) {
+        await getCachedPath(track.id); // Recheck under the database lock.
+        continue;
+      }
+      track.localCoverPath = knownArtworkPath(track.id) ??
+          await _existingLocalIcon(track.iconUrl) ??
+          knownIconPath(track.id);
+      tracks.add(track);
+      bytes += size;
+    }
+    return (tracks: tracks, bytes: bytes);
+  }
+
+  Future<void> clearCache() => _mutatePins(() async {
+        final dir = await _pinDirectory();
+        final d = await _db.db;
+        // Preserve artwork referenced by other library sources, including pins
+        // made by older versions with their previews beside the MP3.
+        final retained = await _db.getPersistentArtworkTrackIds();
+        await for (final file in dir.list()) {
+          if (file is! File) continue;
+          final id =
+              _previewPattern.firstMatch(path.basename(file.path))?.group(1);
+          if (id != null && retained.contains(id)) {
+            await _migratePreview(file, await getPermanentArtworkDir(), id);
+            continue;
+          }
+          await _deleteIfPresent(file);
+        }
+        await d.delete('cached_tracks');
+        await syncPermanentArtwork();
+      });
 }

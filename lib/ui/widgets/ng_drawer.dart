@@ -6,9 +6,10 @@ import '../screens/authors_screen.dart';
 import '../screens/blacklist_screen.dart';
 import '../screens/cached_tracks_screen.dart';
 import '../screens/settings_screen.dart';
-import '../screens/staged_likes_screen_new.dart';
+import '../screens/staged_likes_screen.dart';
+import 'app_heading.dart';
 
-/// Shared navigation drawer for the three main screens.
+/// Shared navigation drawer for the main screens.
 class NgDrawer extends StatelessWidget {
   const NgDrawer({super.key});
 
@@ -26,24 +27,14 @@ class NgDrawer extends StatelessWidget {
               width: double.infinity,
               padding: const EdgeInsets.all(24),
               color: colorScheme.primaryContainer,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Icon(Icons.music_note, size: 48),
-                  const SizedBox(height: 8),
-                  Text(
-                    'GroundPipe',
-                    style: Theme.of(context).textTheme.headlineSmall,
-                  ),
-                ],
-              ),
+              child: const AppHeading(),
             ),
             ListTile(
               leading: const Icon(Icons.favorite),
               title: const Text('Likes'),
-              trailing: lvm.stagedLikes.isNotEmpty
+              trailing: lvm.likedTracks.isNotEmpty
                   ? Chip(
-                      label: Text(lvm.stagedLikes.length.toString()),
+                      label: Text(lvm.likedTracks.length.toString()),
                       labelStyle: const TextStyle(fontSize: 12),
                       visualDensity: VisualDensity.compact,
                     )

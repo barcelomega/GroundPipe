@@ -1,193 +1,44 @@
-
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:ngmusic/data/model/track.dart';
 import 'package:ngmusic/data/repository/ng_repository.dart';
 
-Track _blank() => Track(
-      id: '1580000',
-      title: 'Xenoglossy',
-      artist: '8-BiTek',
-      genre: '',
-      iconUrl: '',
-      duration: 0,
-      audioType: 3,
-    );
-
-Track _legacy() => Track(
-      id: '1572356',
-      title: 'Xenoglossy',
-      artist: '8-BiTek',
-      genre: '',
-      iconUrl: '',
-      duration: 0,
-      audioType: 3,
-    );
-
 void main() {
-  test('sidestats со страницы трека разбираются в поля Track', () {
-    final html =
-        File('test/fixtures/listen_1572356.html').readAsStringSync();
-    final track = _legacy();
+  final repo = NgRepository();
 
-    NgRepository().parseListenDetails(track, html);
-
+  test(
+      'ID search reads playback, artist and listing metadata from the same page',
+      () {
+    final html = File('test/fixtures/listen_1572356.html').readAsStringSync();
+    final track = repo.trackFromListenPage('1572356', html)!;
+    expect(track.id, '1572356');
+    expect(track.title, 'DPI-filtration');
+    expect(track.artist, 'H31072');
+    expect(track.iconUrl, contains('aicon.ngfiles.com'));
+    expect(track.mp3Url, contains('audio.ngfiles.com'));
     expect(track.listens, '3,754');
-    expect(track.downloads, '53');
-    expect(track.votes, '26');
-    expect(track.faves, '11');
     expect(track.score, '4.78');
-    expect(track.uploaded, 'May 27, 2026');
     expect(track.genre, 'Hip Hop - Olskool');
-    expect(track.fileInfo, contains('MB'));
-    expect(track.fileInfo, contains('Song'));
-    expect(track.description, contains('random garba'));
-    expect(track.license, contains('Please contact me'));
+    expect(track.genreVerified, isTrue);
+    expect(track.peaksUrl,
+        contains('1572356.1779923422-2633005.listen.png?f1779923463'));
   });
 
-  test('Waiting for N more votes: балл спрятан, остаток сохранён', () {
-    final html =
-        File('test/fixtures/listen_waiting.html').readAsStringSync();
-    final track = _blank();
-
-    NgRepository().parseListenDetails(track, html);
-
-    expect(track.votesPending, 3);
+  test('pending score is hidden even when preload data contains a score', () {
+    final html = File('test/fixtures/listen_waiting.html').readAsStringSync();
+    final track = repo.trackFromListenPage('1580000', html)!;
     expect(track.score, isNull);
     expect(track.listens, '96');
   });
 
-  test('ul.trophies даёт награды, включая Frontpaged', () {
-    final track = _blank();
-    NgRepository().parseListenDetails(track, '''
-      <ul class="trophies">
-        <li class="frontpage"><div class="flex-1 padded-vert">
-          <strong>Frontpaged</strong> <a href="/fpa/audio/6/2026">June 17, 2026</a>
-        </div></li>
-        <li class="monthly4"><div><strong>Monthly 4th Place</strong> June 2026</div></li>
-      </ul>
-    ''');
-
-    expect(track.awards.length, 2);
-    expect(track.awards.first.kind, 'frontpage');
-    expect(track.awards.first.label, 'Frontpaged');
-    expect(track.awards.first.date, 'June 17, 2026');
-    expect(track.awards[1].label, 'Monthly 4th Place');
-    expect(track.awards[1].date, contains('June 2026'));
-  });
-
-  test('теги собираются из ссылок /audio/browse/tag/', () {
-    final track = _blank();
-    NgRepository().parseListenDetails(track, '''
-      <a href="https://www.newgrounds.com/audio/browse/tag/chiptune">chiptune</a>
-      <a href="https://www.newgrounds.com/audio/browse/tag/8bit">8bit</a>
-      <a href="https://www.newgrounds.com/audio/browse/tag/chiptune">chiptune</a>
-    ''');
-
-    expect(track.tags, ['8bit', 'chiptune']);
-  });
-
-  test('теги 2026: search/conduct/audio?match=tags разбираются', () {
-    final track = _blank();
-    NgRepository().parseListenDetails(track, '''
-      <dl class="sidestats flex-1">
-        <dt class="tags">Tags</dt>
-        <dd class="tags">
-          <ul>
-            <li><a href="https://www.newgrounds.com/search/conduct/audio?match=tags&amp;tags=classical">classical</a></li>
-            <li><a href="https://www.newgrounds.com/search/conduct/audio?match=tags&amp;tags=orchestral">orchestral</a></li>
-          </ul>
-        </dd>
-      </dl>
-    ''');
-
-    expect(track.tags, ['classical', 'orchestral']);
-  });
-
-  test('теги со сохранённой страницы Holy Knight Yusto', () {
-    final html =
-        File('test/fixtures/listen_yusto.html').readAsStringSync();
-    final track = _blank();
-
-    NgRepository().parseListenDetails(track, html);
-
-    expect(track.tags, contains('classical'));
-    expect(track.tags, contains('orchestral'));
-  });
-
-  test('Author Comments: HTML с картинками сохраняется вместе с текстом', () {
-    final html =
-        File('test/fixtures/listen_1572356.html').readAsStringSync();
-    final track = _legacy();
-
-    NgRepository().parseListenDetails(track, html);
-
-    expect(track.descriptionHtml, isNotNull);
-    expect(track.descriptionHtml, contains('<p>'));
-    expect(track.descriptionHtml,
-        contains('https://img.ngfiles.com/image-uploads/'));
-    expect(
-        RegExp('iu_1601784_20599008.webp').hasMatch(track.descriptionHtml!),
-        isTrue);
-    expect(track.description, contains('random garba'));
-    expect(track.description, isNot(contains('img.ngfiles.com')));
-  });
-
-  test('поиск по ID: страница listen разбирается в трек', () {
-    final html =
-        File('test/fixtures/listen_1572356.html').readAsStringSync();
-    final repo = NgRepository();
-    final t = repo.trackFromListenPage('1572356', html);
-
-    expect(t, isNotNull);
-    expect(t!.id, '1572356');
-    expect(t.title, 'DPI-filtration');
-    expect(t.artist, 'H31072');
-    expect(t.iconUrl, contains('aicon.ngfiles.com'));
-    expect(t.mp3Url, contains('audio.ngfiles.com'));
-
-    repo.enrichFromHtml(t, html);
-    expect(t.listens, '3,754');
-    expect(t.score, '4.78');
-    expect(t.genre, 'Hip Hop - Olskool');
-    expect(t.uploaded, 'May 27, 2026');
-    expect(t.descriptionHtml, isNotNull);
-  });
-
-  test('мой голос парсится из checked-радио votebar-а', () {
-    final html = File('test/fixtures/listen_voted.html').readAsStringSync();
-    final repo = NgRepository();
-
-    expect(repo.parseMyVote(html), 10);
-
-    final noVote =
-        File('test/fixtures/listen_1572356.html').readAsStringSync();
-    expect(repo.parseMyVote(noVote), isNull);
-  });
-
-  test('обложка отдаётся кандидатами от _raw.png к превью', () {
-    final track = _legacy()
-      ..iconUrl = 'https://aicon.ngfiles.com/1572/1572356_medium.webp?f1';
-
-    expect(track.artworkUrls.first,
-        'https://aicon.ngfiles.com/1572/1572356_raw.png');
-    expect(track.artworkUrls[1],
-        'https://aicon.ngfiles.com/1572/1572356_raw.jpg');
-    expect(track.artworkUrls[2],
-        'https://aicon.ngfiles.com/1572/1572356_full.webp?f1');
-  });
-
-  test('peaks URL парсится из NgAudioPlayer JSON', () {
-    final html =
-        File('test/fixtures/listen_1572356.html').readAsStringSync();
-    final track = _legacy();
-
-    NgRepository().parseListenDetails(track, html);
-
-    expect(track.peaksUrl, isNotNull);
-    expect(track.peaksUrl, contains('audio_peaks'));
-    expect(track.peaksUrl, contains('1572356'));
-    expect(track.peaksUrl, contains('.listen.png'));
+  test('malformed preload data does not hide a usable audio meta tag', () {
+    final track = repo.trackFromListenPage('42', '''
+      <script type="application/json" id="preload-data">[</script>
+      <meta property="og:title" content="Track">
+      <meta property="og:audio" content="https://audio.ngfiles.com/0/42.mp3">
+      <dl class="sidestats"><dt>Genre</dt><dd>Ambient</dd></dl>
+    ''')!;
+    expect(track.mp3Url, 'https://audio.ngfiles.com/0/42.mp3');
+    expect(track.genre, 'Ambient');
   });
 }

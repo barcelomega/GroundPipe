@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../data/model/playlist.dart';
+import '../data/model/ng_audio_genres.dart';
 import '../data/model/track.dart';
 import '../data/repository/local_db.dart';
 import '../data/repository/cache_manager.dart';
@@ -12,11 +13,14 @@ class LibraryViewModel extends ChangeNotifier {
   final _repo = NgRepository();
   final _cacheOperations = <String>{};
   int cacheRevision = 0;
+  int recommendationFilterRevision = 0;
 
   bool isCacheBusy(String trackId) => _cacheOperations.contains(trackId);
 
   List<Playlist> playlists = [];
-  List<StagedLike> stagedLikes = [];
+  List<Track> likedTracks = const [];
+  Set<String> likedGenreIds = const {};
+  List<Track> filteredLikedTracks = const [];
   Set<String> playlistTrackIds = {};
   bool isLoading = false;
 
@@ -31,11 +35,7 @@ class LibraryViewModel extends ChangeNotifier {
 
   Future<void> _init() async {
     await refresh();
-    final changed = await _cache.backfillArtwork();
-    if (changed) {
-      cacheRevision++;
-      notifyListeners();
-    }
+    await backfillCachedArtwork();
   }
 
   void clearError() {
@@ -49,12 +49,14 @@ class LibraryViewModel extends ChangeNotifier {
     notifyListeners();
 
     playlists = await _db.getPlaylists();
-    stagedLikes = await _db.getStagedLikes();
+    likedTracks =
+        (await _db.getStagedLikes()).map((like) => like.toTrack()).toList();
+    _filterLikes();
     playlistTrackIds = await _db.getAllPlaylistTrackIds();
 
     _stagedLikeIds
       ..clear()
-      ..addAll(stagedLikes.map((s) => s.trackId));
+      ..addAll(likedTracks.map((track) => track.id));
 
     // Load blacklist IDs
     _blacklistedIds.clear();
@@ -64,6 +66,7 @@ class LibraryViewModel extends ChangeNotifier {
 
     _cache.schedulePermanentArtworkSync();
     isLoading = false;
+    recommendationFilterRevision++;
     notifyListeners();
   }
 
@@ -73,12 +76,16 @@ class LibraryViewModel extends ChangeNotifier {
   Future<void> addToBlacklist(Track track) async {
     await _db.addToBlacklist(track);
     _blacklistedIds.add(track.id);
+    recommendationFilterRevision++;
+    _cache.schedulePermanentArtworkSync();
     notifyListeners();
   }
 
   Future<void> removeFromBlacklist(String trackId) async {
     await _db.removeFromBlacklist(trackId);
     _blacklistedIds.remove(trackId);
+    recommendationFilterRevision++;
+    _cache.schedulePermanentArtworkSync();
     notifyListeners();
   }
 
@@ -87,6 +94,22 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   // Staged likes methods
+  void setLikedGenres(Set<String> ids) {
+    if (setEquals(ids, likedGenreIds)) return;
+    likedGenreIds = Set.unmodifiable(ids);
+    _filterLikes();
+    notifyListeners();
+  }
+
+  void _filterLikes() {
+    filteredLikedTracks = likedGenreIds.isEmpty
+        ? likedTracks
+        : likedTracks
+            .where((track) => likedGenreIds
+                .contains(NgAudioGenres.idForStoredGenre(track.genre)))
+            .toList();
+  }
+
   bool isStagedLike(String trackId) => _stagedLikeIds.contains(trackId);
 
   Future<void> addStagedLike(Track track) async {
@@ -95,9 +118,11 @@ class LibraryViewModel extends ChangeNotifier {
     await refresh();
   }
 
-  Future<void> removeStagedLike(String trackId) async {
-    await _db.removeStagedLike(trackId);
-    _stagedLikeIds.remove(trackId);
+  Future<void> removeStagedLike(String trackId) => removeStagedLikes([trackId]);
+
+  Future<void> removeStagedLikes(List<String> trackIds) async {
+    await _db.removeStagedLikes(trackIds);
+    _stagedLikeIds.removeAll(trackIds);
     await refresh();
   }
 
@@ -239,18 +264,12 @@ class LibraryViewModel extends ChangeNotifier {
   Future<bool> isTrackInPlaylist(int playlistId, String trackId) =>
       _db.isTrackInPlaylist(playlistId, trackId);
 
-  Future<void> addTrackToPlaylist(Playlist pl, Track track) async {
-    if (pl.id != null) {
-      await _db.addTrackToPlaylist(pl.id!, track);
-    }
-    await refresh();
-  }
+  Future<void> addTrackToPlaylist(Playlist pl, Track track) =>
+      addTracksToPlaylist(pl, [track]);
 
   Future<void> addTracksToPlaylist(Playlist pl, List<Track> tracks) async {
     if (pl.id != null) {
-      for (final track in tracks) {
-        await _db.addTrackToPlaylist(pl.id!, track);
-      }
+      await _db.addTracksToPlaylist(pl.id!, tracks);
     }
     await refresh();
   }
@@ -265,14 +284,14 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   Future<bool> removeTrackFromPlaylist(int playlistId, String trackId) async {
-    await _db.removeTrackFromPlaylist(playlistId, trackId);
-    await refresh();
+    await removeTracksFromPlaylist(playlistId, [trackId]);
     return true;
   }
 
-  Future<List<PlaylistTrack>> loadPlaylistTracks(Playlist playlist) async {
-    if (playlist.id == null) return [];
-    return await _db.getPlaylistTracks(playlist.id!);
+  Future<void> removeTracksFromPlaylist(
+      int playlistId, List<String> trackIds) async {
+    await _db.removeTracksFromPlaylist(playlistId, trackIds);
+    await refresh();
   }
 
   Future<void> reorderPlaylistTracks(
@@ -282,11 +301,11 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   // Cache management
-  Future<bool> isCached(String trackId) => _cache.isCached(trackId);
-  Future<bool> isTrackCached(String trackId) => isCached(trackId);
+  Future<bool> isTrackCached(String trackId) async =>
+      await _cache.getCachedPath(trackId) != null;
 
-  Future<String?> getCachedPath(String trackId) =>
-      _cache.getCachedPath(trackId);
+  Future<bool> areTracksCached(Iterable<String> trackIds) =>
+      _cache.areTracksCached(trackIds);
 
   Future<String?> cacheTrack(
     Track track, {
@@ -295,9 +314,6 @@ class LibraryViewModel extends ChangeNotifier {
     if (!_cacheOperations.add(track.id)) return null;
     notifyListeners();
     try {
-      if (track.mp3Url == null || track.mp3Url!.isEmpty) {
-        await _repo.enrichTrack(track);
-      }
       return await _cache.cacheTrack(track, onProgress: onProgress);
     } finally {
       _cacheOperations.remove(track.id);
@@ -318,13 +334,21 @@ class LibraryViewModel extends ChangeNotifier {
     }
   }
 
-  Future<List<Track>> getCachedTracks() => _cache.getCachedTracks();
+  Future<int> removeCachedTracks(Iterable<String> trackIds) async {
+    final ids = trackIds.where(_cacheOperations.add).toSet();
+    if (ids.isEmpty) return 0;
+    notifyListeners();
+    try {
+      return await _cache.removeCachedTracks(ids);
+    } finally {
+      _cacheOperations.removeAll(ids);
+      cacheRevision++;
+      notifyListeners();
+    }
+  }
 
-  Future<String?> getCachedArtworkPath(String trackId) =>
-      _cache.getCachedArtworkPath(trackId);
-
-  Future<String?> getCachedIconPath(String trackId) =>
-      _cache.getCachedIconPath(trackId);
+  Future<({List<Track> tracks, int bytes})> getCachedTracks() =>
+      _cache.getCachedTracks();
 
   Future<bool> backfillCachedArtwork() async {
     final changed = await _cache.backfillArtwork();
@@ -335,16 +359,11 @@ class LibraryViewModel extends ChangeNotifier {
     return changed;
   }
 
-  Future<int> getCacheSize() => _cache.getCacheSize();
-
   Future<void> clearCache() async {
     await _cache.clearCache();
     cacheRevision++;
     notifyListeners();
   }
-
-  Future<void> clearCacheToSize(int targetBytes) =>
-      _cache.clearCacheToSize(targetBytes);
 }
 
 /// Summary of a Likes import, used by the UI to report the result.

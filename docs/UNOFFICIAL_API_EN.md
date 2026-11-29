@@ -82,7 +82,7 @@ ng_session=…; ng_remember=…; ng_user0=…; XSRF-TOKEN=…; newgrounds_sessio
 Every page carries a meta tag:
 
 ```html
-<meta name="csrf-token" content="NiZ1eFflg5QQEvqYU0VY4OUmhEwYhlPw6zixFwZX">
+<meta name="csrf-token" content="example-csrf-token">
 ```
 
 The site's jQuery sends it with every AJAX request as a header:

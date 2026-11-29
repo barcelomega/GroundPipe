@@ -8,6 +8,7 @@ import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.ln
+import kotlin.math.pow
 
 @UnstableApi
 class StretchAudioProcessor(
@@ -26,12 +27,19 @@ class StretchAudioProcessor(
     private var stretchProcessor: StretchEngine? = null
     private var speed = 1.0f
     private var pitchShift = 0.0f
+    // Written by the service, sampled once per buffer on the playback thread.
+    @Volatile private var gain = 1.0f
+
     private var inputFramesProcessed = 0L
     private var outputFramesProduced = 0L
     private var outputFrameRemainder = 0.0
     
     private var inputBuffer = FloatArray(0)
     private var outputBuffer = FloatArray(0)
+
+    fun setTrackGain(gainDb: Int) {
+        gain = 10.0.pow(gainDb.coerceIn(-12, 12) / 20.0).toFloat()
+    }
 
     fun applyPlaybackParameters(parameters: PlaybackParameters): PlaybackParameters {
         ensureProcessor()
@@ -125,29 +133,9 @@ class StretchAudioProcessor(
             return
         }
         
-        // Passthrough if processor not yet initialized
-        if (stretchProcessor == null) {
-            if (buffer.capacity() < size) {
-                buffer = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
-            }
-            buffer.clear()
-            buffer.put(inputBuffer)
-            buffer.flip()
-            val frames = size / (2 * inputAudioFormat.channelCount)
-            recordFrames(frames, frames)
-            return
-        }
-        
-        // Passthrough when no effects applied
-        if (speed == 1.0f && pitchShift == 0.0f) {
-            if (buffer.capacity() < size) {
-                buffer = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
-            }
-            buffer.clear()
-            buffer.put(inputBuffer)
-            buffer.flip()
-            val frames = size / (2 * inputAudioFormat.channelCount)
-            recordFrames(frames, frames)
+        val bufferGain = gain
+        if (stretchProcessor == null || (speed == 1.0f && pitchShift == 0.0f)) {
+            outputUnstretched(inputBuffer, bufferGain)
             return
         }
 
@@ -197,7 +185,7 @@ class StretchAudioProcessor(
             val outShortBuffer = buffer.asShortBuffer()
             // Convert float [-1.0, 1.0] back to 16-bit PCM
             for (i in 0 until actualOutputSamples) {
-                val sample = (outputBuffer[i] * 32767.0f).toInt().coerceIn(-32768, 32767)
+                val sample = (outputBuffer[i] * bufferGain * 32767.0f).toInt().coerceIn(-32768, 32767)
                 outShortBuffer.put(sample.toShort())
             }
             buffer.limit(outputByteCount)
@@ -207,15 +195,28 @@ class StretchAudioProcessor(
             // Preserve the input and its time mapping if a buffer cannot be
             // stretched. Never return stale output from the previous buffer.
             inputBuffer.position(inputStart)
-            if (buffer.capacity() < size) {
-                buffer = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
-            }
-            buffer.clear()
-            buffer.put(inputBuffer)
-            buffer.flip()
-            recordFrames(frameCount, frameCount)
+            outputUnstretched(inputBuffer, bufferGain)
             outputFrameRemainder = 0.0
         }
+    }
+
+    private fun outputUnstretched(input: ByteBuffer, gain: Float) {
+        val size = input.remaining()
+        if (buffer.capacity() < size) {
+            buffer = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
+        }
+        buffer.clear()
+        if (gain == 1f) {
+            buffer.put(input)
+        } else {
+            while (input.remaining() >= 2) {
+                val sample = (input.short * gain).toInt().coerceIn(-32768, 32767)
+                buffer.putShort(sample.toShort())
+            }
+        }
+        buffer.flip()
+        val frames = size / (2 * inputAudioFormat.channelCount)
+        recordFrames(frames, frames)
     }
 
     override fun queueEndOfStream() {

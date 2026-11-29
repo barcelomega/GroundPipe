@@ -27,9 +27,9 @@ class _ArtistScreenState extends State<ArtistScreen> {
   bool _loading = true;
   String? _error;
   late final String _artistName;
+  String get _queueId => 'artist:$_artistName';
   final List<Track> _tracks = [];
-  int _page = 1;
-  bool _hasMore = true;
+  int? _nextPage = 1;
   bool _loadingMore = false;
   final _repo = NgRepository();
   final _scroll = ScrollController();
@@ -53,10 +53,11 @@ class _ArtistScreenState extends State<ArtistScreen> {
   }
 
   Future<void> _loadArtistTracks() async {
-    if (_loadingMore || !_hasMore) return;
+    final page = _nextPage;
+    if (_loadingMore || page == null) return;
 
     setState(() {
-      if (_page == 1) {
+      if (page == 1) {
         _loading = true;
       } else {
         _loadingMore = true;
@@ -66,17 +67,18 @@ class _ArtistScreenState extends State<ArtistScreen> {
 
     try {
       final (newTracks, next) =
-          await _repo.getArtistTracksPage(_artistName, page: _page);
+          await _repo.getArtistTracksPage(_artistName, page: page);
       if (!mounted) return;
+      final ids = _tracks.map((t) => t.id).toSet();
+      final fresh = newTracks.where((t) => ids.add(t.id)).toList();
+      final nextPage = NgRepository.nextPageNumber(next);
       setState(() {
-        final ids = _tracks.map((t) => t.id).toSet();
-        final fresh = newTracks.where((t) => ids.add(t.id)).toList();
         _tracks.addAll(fresh);
-        _page++;
-        _hasMore = next != null && fresh.isNotEmpty;
+        _nextPage = nextPage != null && nextPage > page ? nextPage : null;
         _loading = false;
         _loadingMore = false;
       });
+      context.read<NgViewModel>().extendQueue(_queueId, fresh);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -89,12 +91,16 @@ class _ArtistScreenState extends State<ArtistScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final vm = context.watch<NgViewModel>();
+    final vm = context.read<NgViewModel>();
+    final hasPlayer =
+        context.select<NgViewModel, bool>((vm) => vm.currentTrack != null);
     final lvm = context.watch<LibraryViewModel>();
     final authors = context.watch<AuthorsViewModel>();
     final author = Author(username: _artistName, name: _artistName);
     final blocked = authors.stateOf(author).blocked;
     final visible = _tracks.where((t) => !lvm.isBlacklisted(t.id)).toList();
+    final activeQueue =
+        context.select<NgViewModel, bool>((vm) => vm.isActiveQueueId(_queueId));
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
@@ -159,9 +165,8 @@ class _ArtistScreenState extends State<ArtistScreen> {
                           FilledButton(
                             onPressed: () {
                               setState(() {
-                                _page = 1;
+                                _nextPage = 1;
                                 _tracks.clear();
-                                _hasMore = true;
                               });
                               _loadArtistTracks();
                             },
@@ -170,7 +175,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
                         ],
                       ),
                     )
-                  : visible.isEmpty
+                  : visible.isEmpty && _nextPage == null
                       ? Center(
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -193,7 +198,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
                       : ListView.builder(
                           controller: _scroll,
                           itemCount: visible.length +
-                              (_hasMore || _error != null ? 1 : 0),
+                              (_nextPage != null || _error != null ? 1 : 0),
                           itemBuilder: (context, index) {
                             if (index == visible.length) {
                               if (_error != null) {
@@ -218,16 +223,18 @@ class _ArtistScreenState extends State<ArtistScreen> {
                             return TrackListItem(
                               track: track,
                               isLiked: lvm.isStagedLike(track.id),
+                              highlightCurrentTrack: activeQueue,
                               onTap: () {
-                                vm.setQueueContext(visible);
-                                vm.playTrack(track);
+                                vm.playTrack(track,
+                                    queue: visible, queueId: _queueId);
                               },
                               onLongPress: () =>
-                                  showTrackContextMenu(context, track),
+                                  showTrackContextMenu(context, track,
+                                      showArtistPage: false),
                             );
                           },
                         ),
-      bottomNavigationBar: vm.currentTrack == null
+      bottomNavigationBar: !hasPlayer
           ? null
           : const SafeArea(
               top: false,

@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../data/model/author.dart';
 import '../../viewmodel/authors_viewmodel.dart';
-import 'artist_screen.dart';
 import '../widgets/author_avatar.dart';
+import '../widgets/context_menu_sheet.dart';
+import 'artist_screen.dart';
 
 enum _SubscriptionsMenuAction { import, clear }
+
+enum _AuthorMenuAction { subscription, block }
 
 class AuthorsScreen extends StatefulWidget {
   final bool blocked;
@@ -91,6 +95,82 @@ class _AuthorsScreenState extends State<AuthorsScreen> {
     }
   }
 
+  Future<void> _showSubscriptionsOptions(bool canClear) async {
+    final action = await showContextMenuSheet<_SubscriptionsMenuAction>(
+      context,
+      (_) => ContextMenuSheet(
+        header: const ContextMenuHeader(title: 'Subscriptions'),
+        actions: [
+          const ContextMenuOption(
+            value: _SubscriptionsMenuAction.import,
+            icon: Icons.download_outlined,
+            label: 'Import Subscriptions',
+          ),
+          ContextMenuOption(
+            value: _SubscriptionsMenuAction.clear,
+            icon: Icons.delete_sweep_outlined,
+            label: 'Clear Subscriptions',
+            enabled: canClear,
+            destructive: true,
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    switch (action) {
+      case _SubscriptionsMenuAction.import:
+        await _showImportDialog();
+      case _SubscriptionsMenuAction.clear:
+        await _confirmClearSubscriptions();
+      case null:
+        break;
+    }
+  }
+
+  Future<void> _showAuthorActions(Author author) async {
+    final action = await showContextMenuSheet<_AuthorMenuAction>(
+      context,
+      (_) => ContextMenuSheet(
+        header: ContextMenuHeader(
+          leading: AuthorAvatar(author: author.username, size: 56),
+          title: author.name,
+          subtitle: '@${author.username}',
+        ),
+        actions: [
+          ContextMenuOption(
+            value: _AuthorMenuAction.subscription,
+            icon: author.subscribed
+                ? Icons.person_remove_outlined
+                : Icons.person_add_outlined,
+            label: author.subscribed ? 'Unsubscribe' : 'Subscribe',
+          ),
+          ContextMenuOption(
+            value: _AuthorMenuAction.block,
+            icon: author.blocked ? Icons.lock_open_outlined : Icons.block,
+            label: author.blocked ? 'Unblock' : 'Block',
+            destructive: !author.blocked,
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    final vm = context.read<AuthorsViewModel>();
+    try {
+      switch (action) {
+        case _AuthorMenuAction.subscription:
+          await vm.setSubscribed(author, !author.subscribed);
+        case _AuthorMenuAction.block:
+          await vm.setBlocked(author, !author.blocked);
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not save author preferences')),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final vm = context.watch<AuthorsViewModel>();
@@ -101,34 +181,12 @@ class _AuthorsScreenState extends State<AuthorsScreen> {
         actions: widget.blocked
             ? null
             : [
-                PopupMenuButton<_SubscriptionsMenuAction>(
+                IconButton(
                   icon: const Icon(Icons.more_vert),
                   tooltip: 'Subscriptions options',
-                  enabled: !_importing,
-                  onSelected: (action) {
-                    if (action == _SubscriptionsMenuAction.import) {
-                      _showImportDialog();
-                    } else {
-                      _confirmClearSubscriptions();
-                    }
-                  },
-                  itemBuilder: (context) => [
-                    const PopupMenuItem(
-                      value: _SubscriptionsMenuAction.import,
-                      child: _SubscriptionsMenuRow(
-                        icon: Icons.download_outlined,
-                        label: 'Import Subscriptions',
-                      ),
-                    ),
-                    PopupMenuItem(
-                      value: _SubscriptionsMenuAction.clear,
-                      enabled: authors.isNotEmpty,
-                      child: const _SubscriptionsMenuRow(
-                        icon: Icons.delete_sweep_outlined,
-                        label: 'Clear Subscriptions',
-                      ),
-                    ),
-                  ],
+                  onPressed: _importing
+                      ? null
+                      : () => _showSubscriptionsOptions(authors.isNotEmpty),
                 ),
               ],
         bottom: _importing
@@ -157,36 +215,10 @@ class _AuthorsScreenState extends State<AuthorsScreen> {
                       title: Text(author.name,
                           maxLines: 1, overflow: TextOverflow.ellipsis),
                       subtitle: Text('@${author.username}'),
-                      trailing: PopupMenuButton<String>(
-                        onSelected: (action) async {
-                          try {
-                            if (action == 'subscription') {
-                              await vm.setSubscribed(
-                                  author, !author.subscribed);
-                            } else {
-                              await vm.setBlocked(author, !author.blocked);
-                            }
-                          } catch (_) {
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                    content: Text(
-                                        'Could not save author preferences')),
-                              );
-                            }
-                          }
-                        },
-                        itemBuilder: (_) => [
-                          PopupMenuItem(
-                              value: 'subscription',
-                              child: Text(author.subscribed
-                                  ? 'Unsubscribe'
-                                  : 'Subscribe')),
-                          PopupMenuItem(
-                              value: 'block',
-                              child:
-                                  Text(author.blocked ? 'Unblock' : 'Block')),
-                        ],
+                      trailing: IconButton(
+                        icon: const Icon(Icons.more_vert),
+                        tooltip: 'Actions for ${author.name}',
+                        onPressed: () => _showAuthorActions(author),
                       ),
                       onTap: () => Navigator.push(
                           context,
@@ -250,24 +282,6 @@ class _ImportSubscriptionsDialogState
             child: const Text('Import'),
           ),
         ),
-      ],
-    );
-  }
-}
-
-class _SubscriptionsMenuRow extends StatelessWidget {
-  final IconData icon;
-  final String label;
-
-  const _SubscriptionsMenuRow({required this.icon, required this.label});
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Icon(icon, size: 20),
-        const SizedBox(width: 12),
-        Text(label),
       ],
     );
   }

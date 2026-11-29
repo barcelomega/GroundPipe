@@ -26,6 +26,8 @@ class TimelineFeed {
   final _pool = <Track>[];
   final _seen = <String>{};
   final List<Track> _emitted = [];
+  final _newTrackIds = <String>{};
+  Set<String>? _refreshBaseline;
   final void Function(int completed, int total)? onProgress;
   final void Function()? onMerging;
   void Function(String artist)? onAuthorChanged;
@@ -34,9 +36,20 @@ class TimelineFeed {
   TimelineFeed({
     required List<Author> authors,
     required this.loadPage,
+    TimelineFeed? previous,
     this.onProgress,
     this.onMerging,
-  }) : _sources = authors.map(_AuthorFeed.new).toList();
+  }) : _sources = authors.map(_AuthorFeed.new).toList() {
+    if (previous != null) {
+      // Include tracks already fetched for the old feed, even off screen.
+      _refreshBaseline = previous._refreshBaseline;
+      if (_refreshBaseline == null &&
+          previous.totalAuthors > 0 &&
+          previous.completedAuthors == previous.totalAuthors) {
+        _refreshBaseline = Set.of(previous._seen);
+      }
+    }
+  }
 
   int get totalAuthors => _sources.length;
   List<Track> get emittedTracks => List.unmodifiable(_emitted);
@@ -47,6 +60,14 @@ class TimelineFeed {
   int get completedAuthors => loadedPages;
   bool get hasMore =>
       _pool.isNotEmpty || _sources.any((source) => !source.loaded);
+
+  bool isNewTrack(String id) => _newTrackIds.contains(id);
+
+  /// Outlines belong to one visit to Timeline, even during a refresh.
+  void dismissNewTracks() {
+    _newTrackIds.clear();
+    _refreshBaseline = null;
+  }
 
   Future<void> _ensureLoaded() async {
     final pending = _sources.where((source) => !source.loaded).toList();
@@ -85,6 +106,12 @@ class TimelineFeed {
   Future<List<Track>> take(int count) async {
     if (count <= 0) return [];
     await _ensureLoaded();
+    final baseline = _refreshBaseline;
+    if (baseline != null) {
+      _newTrackIds.addAll(
+          _pool.map((track) => track.id).where((id) => !baseline.contains(id)));
+      _refreshBaseline = null;
+    }
     if (_pool.isEmpty) return [];
 
     final takeCount = count < _pool.length ? count : _pool.length;
@@ -124,8 +151,8 @@ class TimelineFeed {
             }
         ],
         'seen': _seen.toList(),
-        'pool': _pool.map(_trackToJson).toList(),
-        'emitted': _emitted.map(_trackToJson).toList(),
+        'pool': _pool.map((track) => track.toJson()).toList(),
+        'emitted': _emitted.map((track) => track.toJson()).toList(),
       };
 
   factory TimelineFeed.fromJson({
@@ -160,7 +187,8 @@ class TimelineFeed {
         feed._sources.map((source) => source.author.username).toSet();
     List<Track> parseTracks(String key) => (json[key] as List? ?? const [])
         .cast<Map>()
-        .map((track) => trackFromJson(Map<String, dynamic>.from(track)))
+        .map((track) => Track.fromJson(Map<String, dynamic>.from(track),
+            legacyTimeline: true))
         .where((track) => _belongsTo(track, allowedAuthors))
         .toList();
 
@@ -180,27 +208,4 @@ class TimelineFeed {
     if (raw.trim().isEmpty) return true;
     return usernames.contains(Author.key(raw));
   }
-
-  static Map<String, dynamic> _trackToJson(Track track) => {
-        'id': track.id,
-        'title': track.title,
-        'artist': track.artist,
-        'authorUrl': track.authorUrl,
-        'iconUrl': track.iconUrl,
-        'duration': track.duration,
-        'audioType': track.audioType,
-        'genre': track.genre,
-      };
-
-  static Track trackFromJson(Map<String, dynamic> json) => Track(
-        id: json['id'] as String,
-        title: json['title'] as String,
-        artist: json['artist'] as String,
-        authorUrl: json['authorUrl'] as String?,
-        iconUrl: json['iconUrl'] as String,
-        duration: json['duration'] as int,
-        audioType: json['audioType'] as int,
-        genre: json['genre'] as String? ?? '',
-        genreVerified: (json['genre'] as String? ?? '').isNotEmpty,
-      );
 }

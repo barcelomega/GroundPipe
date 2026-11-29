@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultDataSource
@@ -25,6 +26,7 @@ import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.barcelomega.groundpipe.MainActivity
+import com.barcelomega.groundpipe.GroundPipeRuntime
 import com.barcelomega.groundpipe.R
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -49,6 +51,24 @@ class PlaybackService : MediaSessionService() {
             Bundle.EMPTY
         )
 
+        private val sessionCommands =
+            MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .add(LIKE_COMMAND).add(CLOSE_COMMAND).build()
+
+        private fun playerCommands(): Player.Commands {
+            val bridge = PlaybackBridge.instance
+            val commands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
+            if (bridge?.canSkipPrevious != true) {
+                commands.remove(Player.COMMAND_SEEK_TO_PREVIOUS)
+                    .remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            }
+            if (bridge?.canSkipNext != true) {
+                commands.remove(Player.COMMAND_SEEK_TO_NEXT)
+                    .remove(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            }
+            return commands.build()
+        }
+
         private fun notificationButtons(liked: Boolean): List<CommandButton> {
             val button = CommandButton.Builder(
                 if (liked) CommandButton.ICON_HEART_FILLED
@@ -69,6 +89,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private var mediaSession: MediaSession? = null
+    private val audioProcessor = StretchAudioProcessor()
     private var mediaCache: SimpleCache? = null
     private var liked = false
     private var closing = false
@@ -85,7 +106,7 @@ class PlaybackService : MediaSessionService() {
             StandaloneDatabaseProvider(this)
         )
         PlaybackCache.cache = cache
-        PlaybackCache.clearAll()
+        PlaybackCache.clearExcept()
         mediaCache = cache
 
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -100,17 +121,16 @@ class PlaybackService : MediaSessionService() {
             .setConnectTimeoutMs(20_000)
             .setReadTimeoutMs(20_000)
 
-        val upstream = DefaultDataSource.Factory(this, httpFactory)
-        val cacheFactory = CacheDataSource.Factory()
+        val cachedHttp = CacheDataSource.Factory()
             .setCache(cache)
-            .setUpstreamDataSourceFactory(upstream)
+            .setUpstreamDataSourceFactory(httpFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        // Local pins go directly to FileDataSource; only HTTP uses SimpleCache.
+        val sources = DefaultDataSource.Factory(this, cachedHttp)
 
-        val processor = StretchAudioProcessor()
-        
         val innerPlayer = ExoPlayer.Builder(this)
-            .setRenderersFactory(StretchRenderersFactory(this, processor))
-            .setMediaSourceFactory(DefaultMediaSourceFactory(cacheFactory))
+            .setRenderersFactory(StretchRenderersFactory(this, audioProcessor))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(sources))
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -142,13 +162,9 @@ class PlaybackService : MediaSessionService() {
                     session: MediaSession,
                     controller: MediaSession.ControllerInfo
                 ): MediaSession.ConnectionResult {
-                    val commands =
-                        MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-                            .add(LIKE_COMMAND)
-                            .add(CLOSE_COMMAND)
-                            .build()
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                        .setAvailableSessionCommands(commands)
+                        .setAvailableSessionCommands(sessionCommands)
+                        .setAvailablePlayerCommands(playerCommands())
                         .build()
                 }
 
@@ -191,6 +207,14 @@ class PlaybackService : MediaSessionService() {
         session.setMediaButtonPreferences(notificationButtons(liked))
     }
 
+    fun updateSkipControls() {
+        val session = mediaSession ?: return
+        val commands = playerCommands()
+        for (controller in session.connectedControllers) {
+            session.setAvailableCommands(controller, sessionCommands, commands)
+        }
+    }
+
     fun setLiked(liked: Boolean) {
         if (this.liked == liked) return
         this.liked = liked
@@ -223,7 +247,7 @@ class PlaybackService : MediaSessionService() {
 
         // Unbind Flutter's controller first; a bound controller can otherwise
         // keep this service alive even after stopSelf().
-        PlaybackBridge.instance?.release()
+        GroundPipeRuntime.close()
         releasePlayback()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -233,6 +257,8 @@ class PlaybackService : MediaSessionService() {
         val activityManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
         activityManager.appTasks.forEach { it.finishAndRemoveTask() }
     }
+
+    fun setTrackGain(gainDb: Int) = audioProcessor.setTrackGain(gainDb)
 
     private fun releasePlayback() {
         val session = mediaSession
