@@ -1,7 +1,7 @@
 name: ngmusic
 description: GroundPipe — Newgrounds Audio Portal client
 publish_to: 'none'
-version: 1.4.0+7
+version: 1.4.1+8
 
 environment:
   sdk: '>=3.9.0 <4.0.0'
