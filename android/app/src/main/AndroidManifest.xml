@@ -81,9 +81,10 @@
             android:name="flutterEmbedding"
             android:value="2"/>
 
+        <!-- Use Skia to avoid native crashes in the Mali Vulkan driver. -->
         <meta-data
-            android:name="io.flutter.embedding.android.ImpellerBackend"
-            android:value="opengles"/>
+            android:name="io.flutter.embedding.android.EnableImpeller"
+            android:value="false"/>
     </application>
 
     <queries>
